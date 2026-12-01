@@ -44,7 +44,7 @@ export default function IdeaAILocalChat() {
   };
 
   return (
-    <div style={{ padding: "20px", maxWidth: "600px", margin: "0 auto", border: "1px solid #333", borderRadius: "10px", backgroundColor: "#1e1e1e", color: "white", fontFamily: "sans-serif" }}>
+    <div style={{ padding: "20px", maxWidth: "600px", margin: "0 auto", border: "1px solid #333", borderRadius: "10px", backgroundColor: "#1e1e1e", color: "white", fontFamily: "'Turaen Sans'" }}>
       <h2>🟢 IdeaAI Yerel Motor Testi (Llama 3)</h2>
       
       <textarea

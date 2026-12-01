@@ -112,8 +112,7 @@ export default function PrivacyPolicyPage() {
 
   return (
     <>
-      <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-      <div style={{ fontFamily: "'Inter', sans-serif", backgroundColor: "#fafafa", minHeight: "100vh", color: "#111" }}>
+      <div style={{ fontFamily: "'Turaen Sans'", backgroundColor: "#fafafa", minHeight: "100vh", color: "#111" }}>
         
         {/* Header */}
         <header style={{ 

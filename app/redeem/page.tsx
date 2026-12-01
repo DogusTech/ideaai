@@ -55,10 +55,7 @@ export default function RedeemPage() {
   };
 
   return (
-    <div className="min-h-screen bg-[#FAFAFA] text-zinc-900 selection:bg-indigo-100 selection:text-indigo-900 flex flex-col" style={{ fontFamily: '"Google Sans Flex", sans-serif' }}>
-      <link rel="preconnect" href="https://fonts.googleapis.com" />
-      <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
-      <link href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:opsz,slnt,wdth,wght,ROND@8..144,-10..0,25..150,400..500,0..100&display=swap" rel="stylesheet" />
+    <div className="min-h-screen bg-[#FAFAFA] text-zinc-900 selection:bg-indigo-100 selection:text-indigo-900 flex flex-col" style={{ fontFamily: "'Turaen Sans'" }}>
 
       {/* Navbar - Landing page ile ayn minimalist tasarm */}
       <nav className="fixed top-0 left-0 right-0 z-50 bg-[#FAFAFA]/80 backdrop-blur-2xl border-b border-zinc-200/50">

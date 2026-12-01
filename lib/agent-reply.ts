@@ -1,3 +1,5 @@
+import { stripToolXml } from "./agent-tools"
+
 /**
  * Local agent replies are structured JSON steps, but compact models regularly
  * return raw JSON, fenced JSON, or JSON truncated mid-string. This module
@@ -21,6 +23,11 @@ export type ParsedAgentReply = {
 export type AgentModelReply = {
   loopText: string
   parsed: ParsedAgentReply
+  /**
+   * Native tool calls requested by the cloud model. When present, the agent
+   * loop executes these real tools instead of parsing XML tags.
+   */
+  toolCalls?: Array<{ id: string; name: string; args: Record<string, unknown> }>
 }
 
 export type SanitizedAgentContent = {
@@ -310,7 +317,7 @@ function humanizeNonAgentText(value: string): string {
   text = text.replace(/```(?:json|JSON)?\s*([\s\S]*?)```/g, (block, body) => hasAgentShape(String(body)) ? "" : block)
   text = text.replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, " ")
   text = text.replace(/<plan_steps[\s\S]*?(?:<\/plan_steps>|$)/gi, " ")
-  text = text.replace(/<(?:read_file|write_file|run_command|patch_file)[^>]*>[\s\S]*?(?:<\/(?:read_file|write_file|run_command|patch_file)>|$)/gi, " ")
+  text = stripToolXml(text)
   text = text.replace(/<[^>]+>/g, " ")
 
   const outside = proseOutsideAgentJson(text)
@@ -350,6 +357,7 @@ export function parseAgentReply(raw: string): ParsedAgentReply {
       .replace(/<think>[\s\S]*?(?:<\/think>|$)/i, " ")
       .replace(/<plan_steps[\s\S]*?(?:<\/plan_steps>|$)/i, " ")
     message = message.replace(/<(?:read_file|write_file|run_command)[^>]*>[\s\S]*?(?:<\/(?:read_file|write_file|run_command)>|$)/gi, " ").trim()
+    message = stripToolXml(message)
     return {
       ...EMPTY_REPLY,
       thought: sanitizeMessage(thought),
@@ -490,12 +498,16 @@ export function formatAgentReplyForChat(reply: ParsedAgentReply, options?: { don
   return parts.join("\n").trim()
 }
 
-export function toAgentModelReply(raw: string): AgentModelReply {
+export function toAgentModelReply(
+  raw: string,
+  toolCalls?: Array<{ id: string; name: string; args: Record<string, unknown> }>,
+): AgentModelReply {
   const parsed = parseAgentReply(raw)
   const structured = parsed.parsedJson || parsed.hadAgentShape
   return {
     loopText: structured ? formatAgentReplyForLoop(parsed) : String(raw ?? "").trim(),
     parsed,
+    toolCalls: toolCalls && toolCalls.length ? toolCalls : undefined,
   }
 }
 
@@ -534,10 +546,7 @@ function stripAgentJsonLeak(value: string): string {
     })
     .join("\n")
   if (hasAgentShape(text)) text = humanizeNonAgentText(text)
-  text = text
-    .replace(/<read_file[^>]*\/?>/gi, "")
-    .replace(/<write_file[\s\S]*?(?:<\/write_file>|$)/gi, "")
-    .replace(/<run_command>[\s\S]*?(?:<\/run_command>|$)/gi, "")
+  text = stripToolXml(text)
   return text.replace(/\n{3,}/g, "\n\n").trim()
 }
 
@@ -563,6 +572,8 @@ export function sanitizeAgentChatContent(raw: string): SanitizedAgentContent {
 
   const plan = extractPlanBlock(formatted)
   let content = stripAgentJsonLeak(plan.withoutPlan)
+  // Absolute render guard: no leaked internal tool XML ever reaches the chat UI.
+  content = stripToolXml(content)
   content = content
     .replace(/^```(?:json|JSON)?\s*/i, "")
     .replace(/\s*```$/i, "")

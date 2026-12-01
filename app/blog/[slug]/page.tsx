@@ -488,7 +488,7 @@ export default async function BlogPost({ params }: { params: Promise<{ slug: str
           {/* IDEA AI CALL TO ACTION (CTA) BLOCK */}
           <div 
             className="mt-12 bg-[#F8F9FA] text-[#1f1f1f] rounded-[32px] p-12 lg:p-16 text-center flex flex-col items-center shadow-sm"
-            style={{ fontFamily: "var(--font-sans), 'Inter Fallback', sans-serif" }}
+            style={{ fontFamily: "var(--font-sans)" }}
           >
             <h2 className="text-[32px] md:text-[36px] font-normal mb-6 leading-tight text-[#1f1f1f]">Try IdeaAI Today</h2>
             <p className="text-[18px] text-[#444746] max-w-[600px] mb-10 leading-relaxed font-normal">

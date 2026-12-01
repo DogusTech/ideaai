@@ -6,6 +6,36 @@ export interface AgentBridgeResponse<T = any> {
   stderr?: string;
   text?: string;
   error?: string;
+  /** Stable machine-readable code, e.g. `LOCAL_MODEL_NOT_VISION`. */
+  code?: string;
+  /** Suggested recovery action, e.g. `select_model`. */
+  action?: string;
+  /** True when the request was cancelled by the user/caller. */
+  aborted?: boolean;
+}
+
+/** OpenAI-compatible multimodal content part used by vision requests. */
+export type AgentContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string } }
+
+/** A conversation message; `content` is text-only or multimodal parts. */
+export interface AgentMessage {
+  role: string
+  content: string | AgentContentPart[]
+  /** Present on assistant turns that requested native tool calls. */
+  tool_calls?: AgentToolCall[]
+  /** Present on `tool` role turns returning a real tool result. */
+  tool_call_id?: string
+  /** Tool name for `tool` role turns. */
+  name?: string
+}
+
+/** Native tool call requested by a cloud model (OpenAI-compatible). */
+export interface AgentToolCall {
+  id: string
+  name: string
+  args: Record<string, unknown>
 }
 
 export interface WorkspaceEntry {
@@ -43,10 +73,46 @@ export class AgentBridge {
     return await ipcRenderer.invoke('read-file-in-workspace', rootPath, filePath);
   }
 
-  static async askLocalAI(messages: any[], options?: { fastPath?: boolean; structured?: boolean }): Promise<AgentBridgeResponse<string>> {
+  static async askLocalAI(messages: AgentMessage[], options?: { fastPath?: boolean; structured?: boolean }): Promise<AgentBridgeResponse<string>> {
     const ipcRenderer = this.getIpcRenderer();
     if (!ipcRenderer) return { success: false, error: 'Not running in Electron' };
     return await ipcRenderer.invoke('ask-local-ai', messages, options || {});
+  }
+
+  static async abortLocalAI(): Promise<void> {
+    const ipcRenderer = this.getIpcRenderer();
+    if (!ipcRenderer) return;
+    try {
+      await ipcRenderer.invoke('abort-local-ai');
+    } catch {
+      // Ignore abort errors when window/IPC is closing
+    }
+  }
+
+  /**
+   * Streams a completion from the sole approved cloud model
+   * (`DeepSeek-V4.1-Flash` on Azure AI Foundry) through the Electron main
+   * process. Tokens arrive on the same `ollama:token` channel used by local
+   * Ollama, so the renderer has one streaming code path for both engines.
+   */
+  static async askCloudAI(
+    messages: AgentMessage[],
+    options?: { model?: string; temperature?: number; topP?: number; maxTokens?: number },
+  ): Promise<AgentBridgeResponse<string> & { toolCalls?: AgentToolCall[] }> {
+    const ipcRenderer = this.getIpcRenderer();
+    if (!ipcRenderer) return { success: false, error: 'Not running in Electron' };
+    return await ipcRenderer.invoke('ask-cloud-ai', messages, options || {});
+  }
+
+  /** Aborts the in-flight Azure AI Foundry request and releases the connection. */
+  static async abortCloudAI(): Promise<void> {
+    const ipcRenderer = this.getIpcRenderer();
+    if (!ipcRenderer) return;
+    try {
+      await ipcRenderer.invoke('abort-cloud-ai');
+    } catch {
+      // Ignore abort errors when window/IPC is closing
+    }
   }
 
   static onLocalToken(listener: (payload: { token: string; done: boolean }) => void) {
@@ -77,6 +143,12 @@ export class AgentBridge {
     const ipcRenderer = this.getIpcRenderer();
     if (!ipcRenderer) return { success: false, error: 'Not running in Electron' };
     return await ipcRenderer.invoke('write-file-in-workspace', rootPath, filePath, content);
+  }
+
+  static async editFileInWorkspace(rootPath: string, filePath: string, search: string, replace: string): Promise<AgentBridgeResponse> {
+    const ipcRenderer = this.getIpcRenderer();
+    if (!ipcRenderer) return { success: false, error: 'Not running in Electron' };
+    return await ipcRenderer.invoke('edit-file-in-workspace', rootPath, filePath, search, replace);
   }
 
   static async deleteFileInWorkspace(rootPath: string, filePath: string): Promise<AgentBridgeResponse> {

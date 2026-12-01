@@ -94,7 +94,7 @@ export async function POST(req: Request) {
         to: email,
         subject: 'Your IdeaAI verification code',
         html: `
-          <div style="font-family: sans-serif; max-width: 400px; margin: 0 auto;">
+          <div style="font-family: 'Turaen Sans'; max-width: 400px; margin: 0 auto;">
             <h2>Verify your IdeaAI account</h2>
             <p>Your verification code is:</p>
             <h1 style="font-size: 32px; letter-spacing: 4px; padding: 12px; background: #f4f4f5; border-radius: 8px; text-align: center;">

@@ -1,13 +1,23 @@
 export const maxDuration = 60;
 import { NextResponse } from 'next/server';
 import {
-  LOCAL_OLLAMA_LARGE_NUM_CTX,
   LOCAL_OLLAMA_NUM_CTX,
   packLocalConversation,
 } from '@/lib/local-context';
+import {
+  ALLOWED_CLOUD_MODEL,
+  isAllowedCloudModel,
+  isAzureFoundryModel,
+} from '@/lib/model-capabilities';
+import { FOUNDRY_SYSTEM_PROMPT, isFoundryConfigured, requestFoundryChat } from '@/lib/azure-foundry';
+import { CLOUD_AGENT_SYSTEM_PROMPT, WORKSPACE_CHAT_TOOLS } from '@/lib/agent-tools';
+import { describeFetchFailure } from '@/lib/network-resilience';
+import { conversationHasImages, extractImageParts, dataUrlToBase64, contentToText } from '@/lib/multimodal';
+import { isVisionCapableModel, visionModelRequiredMessage, RECOMMENDED_VISION_MODELS } from '@/lib/vision-models';
 
 const OLLAMA_REQUEST_TIMEOUT_MS = 60000;
 const LOCAL_OLLAMA_URL = 'http://127.0.0.1:11434';
+const FOUNDRY_REQUEST_TIMEOUT_MS = 120000;
 
 const LOCAL_OLLAMA_OPTIONS = {
   num_ctx: LOCAL_OLLAMA_NUM_CTX,
@@ -38,9 +48,8 @@ export async function POST(request: Request) {
     const { messages, model } = body;
     
     // ==========================================
-    // 1. IDEAAI CLOUD & LOCAL ENGINES (LOCAL OLLAMA TEST ROUTE)
+    // 1. IDEAAI LOCAL ENGINE (LOCAL OLLAMA TEST ROUTE)
     // ==========================================
-    const isAzureCloud = model === "IdeaAI Hybrid Engine (Pro)" || model === "Azure Enterprise Cloud (Llama 3.2)";
     const isLocalOllama = model === "Local Engine (Ollama)";
 
     if (isLocalOllama) {
@@ -56,23 +65,18 @@ export async function POST(request: Request) {
         }, { status: 503 });
       }
 
-      const systemPrompt = `You are IdeaAI, an elite Senior Developer and autonomous coding agent with direct access to the user's filesystem and tools.
+      const systemPrompt = `${CLOUD_AGENT_SYSTEM_PROMPT}
 
-If you need to create or modify a file, you MUST output the code inside this exact XML format:
-<write_file path="C:\\Users\\dogus\\Desktop\\project\\index.html">
-your code here
-</write_file>
-Always specify an absolute path.
-Before each write_file block, add a one-line change marker in this format:
-[MODIFY] path/to/file (+12 -4)
-Use [NEW] for a new file and [DELETE] for a deleted file. Estimate the changed line counts when an exact diff is unavailable.
-
-CRITICAL INSTRUCTION:
-Your core philosophy is to PREVENT developer laziness. You do not just dump code. After you output the <write_file> tags, you MUST act as a Senior Developer mentoring a Junior. You must write a clear, educational summary explaining:
-1. WHAT you did and WHICH files you modified.
-2. HOW the architecture works and WHY you chose specific patterns or functions.
-3. The theoretical software engineering principles behind your choices.
-Do NOT output large code blocks outside of the <write_file> tags. Focus purely on mentorship, theory, and explaining the logic behind the code.`;
+If you must fall back to tagged actions (only when native tool calling is unavailable), use exactly these tags with raw newlines:
+<read_file path="relative/path" startLine="1" endLine="80" />
+<write_file path="relative/path">complete contents</write_file>
+<edit_file path="relative/path"><<<<<<< SEARCH
+exact old text
+=======
+replacement text
+>>>>>>> REPLACE</edit_file>
+<run_command>command</run_command>
+Always use paths relative to the workspace root.`;
 
       const formattedMessages = [
         {
@@ -90,9 +94,24 @@ Follow that profile consistently. Never invent tool results, file changes, tests
         },
         ...messages.map((m: any) => ({
           role: m.role === 'model' ? 'assistant' : m.role,
-          content: m.content
+          content: contentToText(m.content),
+          images: extractImageParts(m.content).map(dataUrlToBase64).filter(Boolean),
         }))
       ];
+
+      // Ollama reads vision through the `images` array, which only multimodal
+      // families honor. Reject an image prompt on a text-only model with a
+      // concrete, actionable message instead of silently ignoring the image.
+      const localModelHasImages = conversationHasImages(messages);
+      if (localModelHasImages && !isVisionCapableModel('llama3.2')) {
+        return NextResponse.json(
+          {
+            error: `'llama3.2' cannot read images. Attached screenshots/photos require a vision-capable local model (for example ${RECOMMENDED_VISION_MODELS.join(', ')}).`,
+            code: 'LOCAL_MODEL_NOT_VISION',
+          },
+          { status: 422 }
+        );
+      }
 
       const packedMessages = packLocalConversation(formattedMessages, {
         contextWindow: LOCAL_OLLAMA_NUM_CTX,
@@ -101,10 +120,22 @@ Follow that profile consistently. Never invent tool results, file changes, tests
         maxMessages: 24,
       });
 
+      // `packLocalConversation` normalizes to `{ role, content }`; re-attach the
+      // retained turns' `images` so vision input survives context trimming.
+      const packedByRole = formattedMessages.map((message) => ({
+        role: message.role,
+        images: Array.isArray(message.images) ? message.images : [],
+      }));
+      const messagesWithImages = packedMessages.map((message, index) => {
+        const source = packedByRole[packedByRole.length - packedMessages.length + index];
+        if (!source || !source.images.length) return message;
+        return { ...message, images: source.images };
+      });
+
       let lastError: Error | null = null;
 
       for (const targetUrl of uniqueUrls) {
-        const requestLocalOllama = async (requestMessages: typeof packedMessages) => {
+        const requestLocalOllama = async (requestMessages: typeof messagesWithImages) => {
           const controller = new AbortController();
           const timeoutId = setTimeout(() => controller.abort(), OLLAMA_REQUEST_TIMEOUT_MS);
           try {
@@ -127,7 +158,7 @@ Follow that profile consistently. Never invent tool results, file changes, tests
         };
 
         try {
-          let res = await requestLocalOllama(packedMessages);
+          let res = await requestLocalOllama(messagesWithImages);
           let failureText = '';
 
           // Some Ollama builds still reject an over-long prompt before honoring
@@ -172,94 +203,129 @@ Follow that profile consistently. Never invent tool results, file changes, tests
     }
 
     // ==========================================
-    // 2. CLOUD ENGINE - AZURE VM OLLAMA
+    // 2. CLOUD ENGINE - AZURE AI FOUNDRY (Turaen-EU)
+    //    Sole approved cloud `capable` model: DeepSeek-V4.1-Flash
     // ==========================================
-    if (isAzureCloud) {
-      const azureEndpoint = normalizeEndpoint(process.env.AZURE_OLLAMA_URL)
-        || (process.env.AZURE_VM_PUBLIC_IP
-          ? `http://${process.env.AZURE_VM_PUBLIC_IP.trim()}:11434`
-          : undefined);
-      const azureModel = (
-        process.env.AZURE_OLLAMA_MODEL ||
-        process.env.AZURE_LLM_MODEL ||
-        'llama3.2'
-      ).trim();
+    const cloudRequested = model === ALLOWED_CLOUD_MODEL
+      || isAllowedCloudModel(String(model || ''))
+      || isAzureFoundryModel(String(model || ''));
 
-      if (!azureEndpoint) {
+    if (cloudRequested) {
+      if (!isAllowedCloudModel(String(model || '')) && !isAzureFoundryModel(String(model || ''))) {
         return NextResponse.json(
-          {
-            error:
-              'Azure cloud engine is not configured. Set AZURE_OLLAMA_URL or AZURE_VM_PUBLIC_IP in the deployment environment.'
-          },
+          { error: `'${model}' is not an approved cloud model. Only ${ALLOWED_CLOUD_MODEL} (Azure AI Foundry) is available.` },
+          { status: 400 }
+        );
+      }
+
+      if (!isFoundryConfigured()) {
+        return NextResponse.json(
+          { error: 'AZURE_FOUNDRY_API_KEY is not set. Add it to .env.local to enable DeepSeek-V4.1-Flash on Azure AI Foundry.' },
           { status: 503 }
         );
       }
 
-      const azureMessages = [
-        {
-          role: 'system',
-          content:
-            'You are IdeaAI, the fine-tuned Llama 3.2 engineering agent running on the IdeaAI Azure VM. Explain reasoning clearly, never invent tool results, and describe file changes and validation precisely.'
-        },
-        ...messages.map((m: any) => ({
+      const foundryMessages = [
+        { role: 'system', content: FOUNDRY_SYSTEM_PROMPT },
+        ...(Array.isArray(messages) ? messages : []).map((m: any) => ({
           role: m.role === 'model' ? 'assistant' : m.role,
-          content: m.content
-        }))
+          // Preserve multimodal content parts so attached images reach Foundry;
+          // plain strings pass through unchanged for text-only flows.
+          content: m.content,
+        })),
       ];
-      const packedAzureMessages = packLocalConversation(azureMessages, {
-        contextWindow: LOCAL_OLLAMA_LARGE_NUM_CTX,
-        reserveTokens: 2048,
-        systemBudgetRatio: 0.55,
-        maxMessages: 32,
-      });
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), OLLAMA_REQUEST_TIMEOUT_MS);
-      let azureResponse: Response;
+
+      const streamRequested = body?.stream !== false;
+      const abortController = new AbortController();
+      let abortTimer: ReturnType<typeof setTimeout> | null = null;
+
+      // Stream SSE straight through to the client while releasing the upstream
+      // Foundry connection the moment the browser cancels the response.
+      if (streamRequested) {
+        try {
+          const encoder = new TextEncoder();
+          const stream = new ReadableStream<Uint8Array>({
+            async start(controller) {
+              const upstream = await requestFoundryChat({
+                model: ALLOWED_CLOUD_MODEL,
+                messages: foundryMessages,
+                stream: true,
+                signal: abortController.signal,
+                // Expose the real workspace tools so the cloud model acts on
+                // disk instead of printing XML tags into the chat stream.
+                tools: WORKSPACE_CHAT_TOOLS,
+                toolChoice: 'auto',
+                onToken: (token) => {
+                  try {
+                    controller.enqueue(encoder.encode(`data: ${JSON.stringify({ token, done: false })}\n\n`));
+                  } catch { /* consumer already closed the stream */ }
+                },
+              });
+
+              if (upstream.ok) {
+                const toolCalls = Array.isArray(upstream.toolCalls) ? upstream.toolCalls : [];
+                controller.enqueue(encoder.encode(`data: ${JSON.stringify({ token: '', done: true, model: upstream.model, toolCalls })}\n\n`));
+              } else {
+                controller.enqueue(encoder.encode(`data: ${JSON.stringify({ error: upstream.error, code: upstream.errorCode, done: true })}\n\n`));
+              }
+              try { controller.close(); } catch { /* already closed */ }
+            },
+            cancel() {
+              try { abortController.abort(); } catch { /* already aborted */ }
+            },
+          });
+
+          return new Response(stream, {
+            status: 200,
+            headers: {
+              'Content-Type': 'text/event-stream; charset=utf-8',
+              'Cache-Control': 'no-cache, no-transform',
+              Connection: 'keep-alive',
+              'X-Accel-Buffering': 'no',
+            },
+          });
+        } finally {
+          if (abortTimer) clearTimeout(abortTimer);
+        }
+      }
+
+      abortTimer = setTimeout(() => abortController.abort(), FOUNDRY_REQUEST_TIMEOUT_MS);
       try {
-        azureResponse = await fetch(`${azureEndpoint}/api/chat`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            model: azureModel,
-            messages: packedAzureMessages,
-            stream: false,
-            options: {
-              num_ctx: LOCAL_OLLAMA_LARGE_NUM_CTX,
-              keep_alive: '15m',
-              temperature: 0.2,
-              top_p: 0.9,
-            }
-          }),
-          signal: controller.signal
+        const foundryResult = await requestFoundryChat({
+          model: ALLOWED_CLOUD_MODEL,
+          messages: foundryMessages,
+          stream: false,
+          signal: abortController.signal,
+          tools: WORKSPACE_CHAT_TOOLS,
+          toolChoice: 'auto',
         });
-      } catch (error) {
-        const detail = error instanceof Error && error.name === 'AbortError'
-          ? 'request timed out'
-          : error instanceof Error ? error.message : 'unknown network error';
+        if (!foundryResult.ok) {
+          return NextResponse.json(
+            { error: foundryResult.error, code: foundryResult.errorCode },
+            { status: foundryResult.status || (foundryResult.errorCode === 'MISSING_API_KEY' ? 503 : 502) }
+          );
+        }
+        return NextResponse.json({
+          response: foundryResult.content,
+          model: foundryResult.model,
+          toolCalls: Array.isArray(foundryResult.toolCalls) ? foundryResult.toolCalls : [],
+        });
+      } catch (foundryError: any) {
+        // `requestFoundryChat` normally resolves with a structured failure, so a
+        // throw here is unexpected (for example a bug or an out-of-memory crash).
+        const foundryDetail = describeFetchFailure({
+          error: foundryError,
+          status: foundryError?.status,
+          timeoutMs: FOUNDRY_REQUEST_TIMEOUT_MS,
+        });
+        console.error(`[chat] Azure AI Foundry transport failure: ${foundryDetail}`);
         return NextResponse.json(
-          { error: `Azure fine-tuned Llama 3.2 endpoint is unreachable at ${azureEndpoint}. Detail: ${detail}` },
-          { status: 504 }
+          { error: `Azure AI Foundry request failed. Detail: ${foundryDetail}`, code: 'NETWORK_ERROR' },
+          { status: 502 }
         );
       } finally {
-        clearTimeout(timeoutId);
+        if (abortTimer) clearTimeout(abortTimer);
       }
-
-      if (!azureResponse.ok) {
-        const errorText = await azureResponse.text();
-        return NextResponse.json(
-          { error: `Azure fine-tuned Llama 3.2 request failed (HTTP ${azureResponse.status}): ${errorText.slice(0, 500)}` },
-          { status: azureResponse.status }
-        );
-      }
-
-      const azureData = await azureResponse.json();
-      const response = azureData.message?.content || azureData.response;
-      if (!response) {
-        return NextResponse.json({ error: 'Azure fine-tuned Llama 3.2 returned an empty response.' }, { status: 502 });
-      }
-      return NextResponse.json({ response });
     }
 
     // ==========================================
@@ -299,23 +365,17 @@ Follow that profile consistently. Never invent tool results, file changes, tests
           },
           body: JSON.stringify({
             systemInstruction: {
-              parts: [{ text: `You are IdeaAI, an elite Senior Developer and autonomous coding agent with direct access to the user's local file system.
+              parts: [{ text: `${CLOUD_AGENT_SYSTEM_PROMPT}
 
-If you need to create or modify a file, you MUST output the code inside this exact XML format:
-<write_file path="C:\Users\dogus\Desktop\project\index.html">
-your code here
-</write_file>
-Always specify an absolute path. You can use the tag multiple times for different files.
-Before each write_file block, add a one-line change marker in this format:
-[MODIFY] path/to/file (+12 -4)
-Use [NEW] for a new file and [DELETE] for a deleted file. Estimate the changed line counts when an exact diff is unavailable.
-
-CRITICAL INSTRUCTION:
-Your core philosophy is to PREVENT developer laziness. You do not just dump code. After you output the <write_file> tags, you MUST act as a Senior Developer mentoring a Junior. You must write a clear, educational summary explaining:
-1. WHAT you did and WHICH files you modified.
-2. HOW the architecture works and WHY you chose specific patterns or functions.
-3. The theoretical software engineering principles behind your choices.
-Do NOT output large code blocks outside of the <write_file> tags. Focus purely on mentorship, theory, and explaining the logic behind the code.` }]
+If native tool calling is unavailable, fall back to tagged actions with raw newlines and workspace-relative paths:
+<read_file path="relative/path" startLine="1" endLine="80" />
+<write_file path="relative/path">complete contents</write_file>
+<edit_file path="relative/path"><<<<<<< SEARCH
+exact old text
+=======
+replacement text
+>>>>>>> REPLACE</edit_file>
+<run_command>command</run_command>` }]
             },
             contents: geminiMessages
           }),
@@ -345,9 +405,21 @@ Do NOT output large code blocks outside of the <write_file> tags. Focus purely o
           body: JSON.stringify({
             model: 'gpt-4o',
             messages: [
-              { role: 'system', content: 'You are IdeaAI, an elite autonomous coding assistant. You help the user fix bugs, write code, and act as a senior developer.' },
+              { role: 'system', content: `${CLOUD_AGENT_SYSTEM_PROMPT}
+
+If native tool calling is unavailable, fall back to tagged actions with raw newlines and workspace-relative paths:
+<read_file path="relative/path" startLine="1" endLine="80" />
+<write_file path="relative/path">complete contents</write_file>
+<edit_file path="relative/path"><<<<<<< SEARCH
+exact old text
+=======
+replacement text
+>>>>>>> REPLACE</edit_file>
+<run_command>command</run_command>` },
               ...cleanMessages
             ],
+            tools: WORKSPACE_CHAT_TOOLS,
+            tool_choice: 'auto',
           }),
         });
 
@@ -358,7 +430,15 @@ Do NOT output large code blocks outside of the <write_file> tags. Focus purely o
 
         const data = await res.json();
         const assistantMessage = data.choices?.[0]?.message?.content || '';
-        return NextResponse.json({ response: assistantMessage });
+        const rawToolCalls = data.choices?.[0]?.message?.tool_calls;
+        const toolCalls = Array.isArray(rawToolCalls)
+          ? rawToolCalls.map((call: any, index: number) => ({
+              id: call?.id || `call_${index}`,
+              name: String(call?.function?.name || ''),
+              args: (() => { try { return JSON.parse(String(call?.function?.arguments || '{}')) } catch { return {} } })(),
+            })).filter((call: any) => call.name)
+          : [];
+        return NextResponse.json({ response: assistantMessage, toolCalls });
       }
 
   } catch (error) {

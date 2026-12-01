@@ -1,8 +1,8 @@
 import { Analytics } from '@vercel/analytics/next';
 import type { Metadata, Viewport } from 'next';
 import './globals.css';
+import './inter.css';
 import 'xterm/css/xterm.css';
-import { satoshi } from '@/lib/fonts';
 import Script from 'next/script';
 
 
@@ -110,9 +110,16 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
       <head>
         <meta name="google" content="notranslate" />
         <meta name="impact-site-verification" content="77c85579-a9bf-40eb-b03c-b9bcf5b8426b" />
+        {/* No-flash theme bootstrap: apply the stored Light/Dark/System preference
+            before first paint so the shell, sidebar and modals never flash. */}
+        <script
+          dangerouslySetInnerHTML={{
+            __html: `(function(){try{var p=localStorage.getItem('turaen-theme')||'system';var d=p==='dark'||(p==='system'&&window.matchMedia('(prefers-color-scheme: dark)').matches);var r=document.documentElement;r.classList.toggle('dark',d);r.classList.toggle('light',!d);r.setAttribute('data-ideaai-theme',d?'dark':'light');r.style.colorScheme=d?'dark':'light';}catch(e){}})();`,
+          }}
+        />
         <Script id="global-schema" type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(globalSchema) }} />
       </head>
-      <body className={`${satoshi.variable} font-sans antialiased`}>
+      <body className="font-sans antialiased">
         <RootLayoutClient>{children}</RootLayoutClient>
       </body>
     </html>

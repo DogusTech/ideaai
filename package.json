@@ -81,6 +81,7 @@
     },
     "files": [
       "main.js",
+      "load-env.js",
       "preload.js",
       "nightshift-daemon.js",
       "public/icon.png",

@@ -5,6 +5,7 @@ import ReactMarkdown from "react-markdown"
 import remarkGfm from "remark-gfm"
 import { Brain, Check, CheckCircle2, ChevronDown, Circle, CircleDashed, Clipboard, FilePlus2, Terminal, Pencil, Search, BriefcaseBusiness } from "lucide-react"
 import { sanitizeAgentChatContent } from "@/lib/agent-reply"
+import { stripToolXml } from "@/lib/agent-tools"
 
 type ChunkType = 'text' | 'think' | 'modify' | 'new' | 'delete'
 
@@ -68,16 +69,30 @@ type Activity = {
 }
 
 function normalizeActivityText(text: string): string {
-  return text.replace(
-    /<write_file\s+path=["']([^"']+)["']>([\s\S]*?)<\/write_file>/gi,
-    (match, path, content) => {
-      const additions = String(content).split(/\r?\n/).filter((line: string) => line.trim()).length;
-      return `\n[NEW] ${path} (+${additions} -0)\n`;
-    }
-  ).replace(
-    /\[(MODIFY|NEW)\]\s+([^\n]+)\s*\n+\[NEW\]\s+\2\s+\(\+(\d+)\s+-0\)/gi,
-    "[$1] $2 (+$3 -0)"
-  );
+  return text
+    .replace(
+      /<write_file\s+path=["']([^"']+)["']>([\s\S]*?)<\/write_file>/gi,
+      (match, path, content) => {
+        const additions = String(content).split(/\r?\n/).filter((line: string) => line.trim()).length;
+        return `\n[NEW] ${path} (+${additions} -0)\n`;
+      }
+    )
+    .replace(
+      /<edit_file\s+path=["']([^"']+)["']>([\s\S]*?)<\/edit_file>/gi,
+      (match, path, content) => {
+        const body = String(content);
+        const search = /<<<<<<< SEARCH\s*\n([\s\S]*?)\n=======/.exec(body)?.[1] ?? "";
+        const replace = /=======\s*\n([\s\S]*?)\n>>>>>>> REPLACE/.exec(body)?.[1] ?? "";
+        const deletions = search.split(/\r?\n/).filter((line: string) => line.trim()).length;
+        const additions = replace.split(/\r?\n/).filter((line: string) => line.trim()).length;
+        return `\n[MODIFY] ${path} (+${additions} -${deletions})\n`;
+      }
+    )
+    .replace(/<run_command(?:\s+timeoutMs=["']\d+["'])?>([\s\S]*?)<\/run_command>/gi, (match, command) => `\n[COMMAND] ${String(command).trim()}\n`)
+    .replace(/<read_file\s+path=["']([^"']+)["'][^>]*\/?>/gi, (match, path) => `\n[READ] ${path}\n`)
+    .replace(/<list_files[^>]*\/?>/gi, "\n")
+    .replace(/<tool_result[\s\S]*?(?:<\/tool_result>|$)/gi, "\n")
+    .replace(/\[(MODIFY|NEW)\]\s+([^\n]+)\s*\n+\[NEW\]\s+\2\s+\(\+(\d+)\s+-0\)/gi, "[$1] $2 (+$3 -0)");
 }
 
 /** Stateless activity parser so text and action rows keep their source order. */
@@ -110,6 +125,9 @@ function parseActivityLine(rawLine: string): Activity | null {
 
   const view = line.match(/^(?:View|Viewed)\s+(.+)$/i)
   if (view) return { kind: "view", label: "View", target: view[1].trim() }
+
+  const read = line.match(/^\[READ\]\s+(.+)$/i)
+  if (read) return { kind: "view", label: "Read", target: read[1].trim() }
 
   const search = line.match(/^(?:Search(?:ed)?|Searched)\s+(.+)$/i)
   if (search) return { kind: "search", label: "Search", target: search[1].trim() }
@@ -249,6 +267,8 @@ function PlanChecklist({ steps, activeIndex, done, durationSeconds }: { steps: s
 function parseAntigravityText(text: string): ParsedChunk[] {
   // Keep file operations visible while hiding implementation code from the chat.
   text = normalizeActivityText(text);
+  // Last-resort guard: raw internal tool XML must never render in the chat UI.
+  text = stripToolXml(text);
   text = text.replace(
     /(?:^|\n)Code\s*\n[\s\S]*?(?=\n(?:Mentor(?:'s)? Summary|Summary)\s*:|$)/gi,
     "\n"
@@ -484,7 +504,11 @@ export function AntigravityMarkdown({ content, onApplyToFile, sanitize = false, 
             <ReactMarkdown
               remarkPlugins={[remarkGfm]}
               components={{
-                code: (props: any) => <CodeBlock {...props} onApplyToFile={onApplyToFile} />
+                code: (props: any) => <CodeBlock {...props} onApplyToFile={onApplyToFile} />,
+                img: ({ src, alt, ...props }: any) => {
+                  if (!src || (typeof src === "string" && src.trim() === "")) return null
+                  return <img src={src} alt={alt ?? ""} {...props} />
+                },
               }}
             >
               {item.content}

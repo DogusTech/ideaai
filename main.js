@@ -1,3 +1,19 @@
+// Load `.env.local` into process.env before anything reads configuration.
+// Uses `dotenv` when available and falls back to a dependency-free parser.
+// Only counts are logged, never secret values.
+const { loadEnvironment } = require('./load-env');
+try {
+  const envResult = loadEnvironment({ baseDir: __dirname });
+  if (envResult.loaded) {
+    const envFileName = require('path').basename(envResult.path);
+    console.info(`[env] Loaded ${envResult.applied}/${envResult.parsed} variable(s) from ${envFileName} via ${envResult.source}.`);
+  } else {
+    console.info('[env] No .env.local file found; relying on the ambient environment.');
+  }
+} catch (error) {
+  console.warn(`[env] Environment loading skipped: ${error && error.message ? error.message : error}`);
+}
+
 const { app, BrowserWindow, ipcMain, nativeTheme, safeStorage, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs').promises;
@@ -368,7 +384,12 @@ function packOllamaMessages(messages, contextWindow, reserveTokens = LOCAL_OLLAM
   const contentBudget = Math.max(768, windowSize - Math.max(0, reserveTokens) - estimateOllamaTokens(LOCAL_CONTEXT_TRUNCATION_MARKER) - 8);
   const normalized = (Array.isArray(messages) ? messages : [])
     .filter((message) => message && typeof message.content === 'string')
-    .map((message) => ({ role: String(message.role || 'user'), content: message.content }));
+    .map((message) => {
+      // Preserve per-message extras (e.g. the vision `images` array) so packing
+      // never silently strips attached images from a retained turn.
+      const entry = { ...message, role: String(message.role || 'user'), content: message.content };
+      return entry;
+    });
   if (!normalized.length) return [];
 
   const systemContent = truncateOllamaText(
@@ -837,7 +858,7 @@ function startTerminalSession(event, { id = 'default', cwd, workspaceRoot, shell
   if (!child) child = spawn(shell, isWindows ? [...shellArgs, ...(requestedShell === 'CMD' || requestedShell === 'WSL' || requestedShell === 'Git Bash' ? [] : ['-Command', '-'])] : ['--noprofile', '--norc', '-i'],
     { cwd: workingDirectory, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, TERM: 'xterm-256color' } });
   const session = {
-    child, pty, key, id, cwd: workingDirectory, workspaceRoot: root, shellName: requestedShell || 'PowerShell', buffer: '', exited: false,
+    child, pty, key, id, cwd: workingDirectory, workspaceRoot: root, shell, shellName: requestedShell || (isWindows && /cmd\.exe$/i.test(shell) ? 'CMD' : 'PowerShell'), buffer: '', exited: false,
     write: (data) => pty ? child.write(String(data)) : child.stdin.write(String(data)),
     resize: (cols, rows) => { if (pty) child.resize(Math.max(2, cols | 0), Math.max(1, rows | 0)); },
     kill: () => { session.exited = true; try { child.kill(); } catch {} },
@@ -1118,32 +1139,31 @@ ipcMain.on('terminal.activate', (event, id = 'default') => {
   if (isTrustedModelRenderer(event)) activeTerminalIds.set(event.sender.id, String(id));
 });
 
-function runCommandInTerminal(event, command, cwd, workspaceRoot) {
+function runCommandInTerminal(_event, command, cwd, workspaceRoot) {
   return new Promise((resolve) => {
-    const id = activeTerminalIds.get(event.sender.id) || 'default';
-    let session = getTerminalSession(event, id);
-    if (!session || session.exited || session.child.killed) {
-      const started = startTerminalSession(event, { id, cwd, workspaceRoot, shell: activeShells.get(event.sender.id) });
-      if (!started.success) return resolve(started);
-      session = getTerminalSession(event, id);
-    }
-    const commandId = `${Date.now()}_${++terminalCommandSequence}`;
-    const timer = setTimeout(() => {
-      pendingTerminalCommands.delete(commandId);
-      resolve({ success: false, stdout: '', stderr: '', error: 'Command timed out after 5 minutes.' });
-    }, 300000);
-    pendingTerminalCommands.set(commandId, { key: session.key, output: '', resolve, timer });
-    const normalizedCommand = String(command || '');
-    const targetCwd = cwd || workspaceRoot;
-    const quotePowerShell = (value) => `'${String(value).replace(/'/g, "''")}'`;
-    const quotePosix = (value) => `'${String(value).replace(/'/g, "'\\''")}'`;
-    const cdPrefix = targetCwd
-      ? (process.platform === 'win32' ? `Set-Location -LiteralPath ${quotePowerShell(targetCwd)}; ` : `cd ${quotePosix(targetCwd)} && `)
-      : '';
-    const script = process.platform === 'win32'
-      ? `${cdPrefix}& { ${normalizedCommand} }; $ideaaiCode = if ($?) { if ($LASTEXITCODE -ne $null) { $LASTEXITCODE } else { 0 } } else { 1 }; Write-Output "__IDEAAI_COMMAND_DONE:${commandId}:$ideaaiCode__"`
-      : `${cdPrefix}{ ${normalizedCommand} }; ideaai_code=$?; printf '\\n__IDEAAI_COMMAND_DONE:${commandId}:%s__\\n' "$ideaai_code"`;
-    session.write(`${script}\n`);
+    const workingDirectory = workspaceRoot
+      ? resolveInsideWorkspace(path.resolve(workspaceRoot), cwd || '.')
+      : path.resolve(cwd || os.homedir());
+    const { exec } = require('child_process');
+    exec(
+      String(command || ''),
+      {
+        cwd: workingDirectory,
+        windowsHide: true,
+        maxBuffer: 10 * 1024 * 1024,
+        timeout: 300000,
+      },
+      (error, stdout, stderr) => {
+        const exitCode = error ? (typeof error.code === 'number' ? error.code : 1) : 0;
+        resolve({
+          success: exitCode === 0,
+          exitCode,
+          stdout: String(stdout || ''),
+          stderr: String(stderr || ''),
+          error: error ? String(error.message || '') : undefined,
+        });
+      }
+    );
   });
 }
 
@@ -1196,6 +1216,29 @@ ipcMain.handle('write-file-in-workspace', async (event, rootPath, filePath, cont
     await fs.mkdir(path.dirname(resolvedPath), { recursive: true });
     await fs.writeFile(resolvedPath, content, 'utf-8');
     return { success: true, content: path.relative(path.resolve(rootPath), resolvedPath) };
+  } catch (error) {
+    return { success: false, error: error.message };
+  }
+});
+
+// Atomic search/replace edit used by the cloud agent's native `edit_file` tool.
+ipcMain.handle('edit-file-in-workspace', async (event, rootPath, filePath, search, replace) => {
+  try {
+    const resolvedPath = resolveInsideWorkspace(rootPath, filePath);
+    const before = await fs.readFile(resolvedPath, 'utf-8');
+    const needle = String(search ?? '');
+    if (!needle) return { success: false, error: 'edit_file requires a non-empty search string.' };
+    const firstIndex = before.indexOf(needle);
+    if (firstIndex < 0) {
+      return { success: false, error: `edit_file could not find the exact search text in ${filePath}. Read the file and retry with exact text.` };
+    }
+    const after = before.slice(0, firstIndex) + String(replace ?? '') + before.slice(firstIndex + needle.length);
+    await fs.writeFile(resolvedPath, after, 'utf-8');
+    return {
+      success: true,
+      content: path.relative(path.resolve(rootPath), resolvedPath),
+      replacements: 1,
+    };
   } catch (error) {
     return { success: false, error: error.message };
   }
@@ -1278,7 +1321,38 @@ const LOCAL_AGENT_STEP_SCHEMA = {
   },
 };
 
+const activeOllamaControllers = new Map();
+
+ipcMain.handle('abort-local-ai', async (event) => {
+  const senderId = event?.sender?.id;
+  if (senderId === undefined) return { success: true };
+  const existing = activeOllamaControllers.get(senderId);
+  if (existing) {
+    activeOllamaControllers.delete(senderId);
+    try { existing.abort(); } catch {}
+  }
+  return { success: true };
+});
+
 ipcMain.handle('ask-local-ai', async (event, messages, options = {}) => {
+  const senderId = event?.sender?.id;
+  if (senderId !== undefined) {
+    const prev = activeOllamaControllers.get(senderId);
+    if (prev) {
+      activeOllamaControllers.delete(senderId);
+      try { prev.abort(); } catch {}
+    }
+  }
+  const controller = new AbortController();
+  if (senderId !== undefined) {
+    activeOllamaControllers.set(senderId, controller);
+    event.sender.once('destroyed', () => {
+      if (activeOllamaControllers.get(senderId) === controller) {
+        activeOllamaControllers.delete(senderId);
+        try { controller.abort(); } catch {}
+      }
+    });
+  }
   try {
     const ready = await ensureOllamaReady();
     if (!ready.success) return { success: false, error: ready.error };
@@ -1286,10 +1360,32 @@ ipcMain.handle('ask-local-ai', async (event, messages, options = {}) => {
     // Fast conversational replies must not wait on hardware probing or workspace work.
     const machine = fastPath ? null : await getMachineSnapshot();
     const model = activeOllamaModel;
-    const promptMessages = [{ role: 'system', content: 'Always respond in clear, concise American English unless the user explicitly requests another language.' }, ...(Array.isArray(messages) ? messages : [])];
+    const incomingMessages = Array.isArray(messages) ? messages : [];
+    const hasImages = conversationHasImages(incomingMessages);
+    if (hasImages && !isVisionCapableModel(model)) {
+      return {
+        success: false,
+        code: 'LOCAL_MODEL_NOT_VISION',
+        action: 'select_model',
+        error: `'${model}' cannot read images. Attached screenshots/photos require a vision-capable local model (for example llava:7b, llama3.2-vision:11b, qwen2.5-vl:7b). Pick a vision model in the model dropdown, or remove the attached images to continue with text only.`,
+      };
+    }
+    const promptMessages = [{ role: 'system', content: 'Always respond in clear, concise American English unless the user explicitly requests another language.' }, ...incomingMessages];
     const runtimeOptions = getOllamaRuntimeOptions(machine, fastPath);
     const contextWindow = Number(runtimeOptions.num_ctx) || LOCAL_OLLAMA_MIN_NUM_CTX;
-    const packedMessages = packOllamaMessages(promptMessages, contextWindow);
+    // Images are budgeted as text for packing, then re-attached as base64 so the
+    // `images` array survives context trimming instead of being silently dropped.
+    const packableMessages = promptMessages.map((message) => ({
+      role: message.role,
+      content: messageContentToText(message.content),
+      images: extractImageSources(message.content),
+    }));
+    const packedMessages = packOllamaMessages(packableMessages, contextWindow).map((message) => {
+      const images = Array.isArray(message.images) ? message.images.map(dataUrlToBase64).filter(Boolean) : [];
+      const result = { role: message.role, content: message.content };
+      if (images.length) result.images = images;
+      return result;
+    });
     const basePayload = { model, messages: packedMessages, stream: true, options: runtimeOptions };
     const structured = Boolean(options?.structured) && !fastPath;
     const supportsThinking = /(^|[-:])(deepseek-r1|qwen3|qwq)(?=[:\-]|$)/i.test(model);
@@ -1298,7 +1394,14 @@ ipcMain.handle('ask-local-ai', async (event, messages, options = {}) => {
       ...(structured ? { format: LOCAL_AGENT_STEP_SCHEMA } : {}),
       ...(supportsThinking ? { think: false } : {}),
     };
-    const requestChat = (payload) => fetch(`${ollamaBaseUrl()}/api/chat`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    console.info('[askLocalAI] Ollama request:', {
+      model,
+      structured,
+      think: supportsThinking ? false : undefined,
+      num_ctx: contextWindow,
+      messageCount: packedMessages.length,
+    });
+    const requestChat = (payload) => fetch(`${ollamaBaseUrl()}/api/chat`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: controller.signal });
     let response = await requestChat(requestPayload);
     let retryMessages = packedMessages;
     if (response.status === 400) {
@@ -1330,6 +1433,7 @@ ipcMain.handle('ask-local-ai', async (event, messages, options = {}) => {
     const decoder = new TextDecoder();
     let buffer = '';
     let text = '';
+    let loggedPreview = false;
     const emit = (payload) => {
       try { if (!event.sender.isDestroyed()) event.sender.send('ollama:token', payload); } catch {}
     };
@@ -1343,7 +1447,14 @@ ipcMain.handle('ask-local-ai', async (event, messages, options = {}) => {
         const item = JSON.parse(line);
         if (item.error) throw new Error(item.error);
         const token = String(item.message?.content || '');
-        if (token) { text += token; emit({ token, done: false }); }
+        if (token) {
+          text += token;
+          if (!loggedPreview && text.length >= 200) {
+            loggedPreview = true;
+            console.info('[askLocalAI] Raw output preview (first 200 chars):', JSON.stringify(text.slice(0, 200)));
+          }
+          emit({ token, done: false });
+        }
       }
       if (done) break;
     }
@@ -1356,6 +1467,9 @@ ipcMain.handle('ask-local-ai', async (event, messages, options = {}) => {
     return { success: true, text };
     
   } catch (error) {
+    if (error?.name === 'AbortError' || controller.signal.aborted) {
+      return { success: false, aborted: true, error: 'Local AI request aborted.' };
+    }
     console.error("Local AI error:", error);
     const message = error?.message || 'Could not connect to Ollama at 127.0.0.1:11434.';
     const unreachable = /ECONNREFUSED|ETIMEDOUT|timed out|fetch failed|could not connect|did not become ready/i.test(message);
@@ -1372,6 +1486,513 @@ ipcMain.handle('ask-local-ai', async (event, messages, options = {}) => {
 });
 // -----------------------------
 // -----------------------------
+
+const ACTIVE_CLOUD_MODEL = 'DeepSeek-V4.1-Flash';
+const DEFAULT_FOUNDRY_ENDPOINT = 'https://turaen-eu.services.ai.azure.com/openai/v1/chat/completions';
+const FOUNDRY_MAX_OUTPUT_TOKENS = 128000;
+const FOUNDRY_REQUEST_TIMEOUT_MS = 120000;
+// Native workspace tool schemas exposed to the cloud model. Paths are relative
+// to the active workspace root; the model must call these instead of printing
+// XML tags. Kept in sync with lib/agent-tools.ts.
+const WORKSPACE_CHAT_TOOLS = [
+  {
+    type: 'function',
+    function: {
+      name: 'read_file',
+      description: "Read a file from the active workspace. Returns the file's real contents. Always read before editing an existing file.",
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          path: { type: 'string', description: 'File path relative to the workspace root.' },
+          startLine: { type: 'integer', description: 'Optional 1-based first line to return.' },
+          endLine: { type: 'integer', description: 'Optional 1-based last line to return.' },
+        },
+        required: ['path'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'write_file',
+      description: 'Create a new file or fully overwrite an existing file with the provided contents. Writes to the real disk immediately.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          path: { type: 'string', description: 'File path relative to the workspace root.' },
+          content: { type: 'string', description: 'The complete file contents to write.' },
+        },
+        required: ['path', 'content'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'edit_file',
+      description: 'Apply a targeted edit to an existing file by replacing an exact `search` string with `replace`. The search text must match the file byte-for-byte.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          path: { type: 'string', description: 'File path relative to the workspace root.' },
+          search: { type: 'string', description: 'Exact existing text to locate (including indentation).' },
+          replace: { type: 'string', description: 'Replacement text. Use an empty string to delete the matched text.' },
+        },
+        required: ['path', 'search', 'replace'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'list_files',
+      description: 'List files and directories in the workspace. Pass an optional subdirectory path; omit to list the workspace root.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { path: { type: 'string', description: 'Optional directory path relative to the workspace root.' } },
+        required: [],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'run_command',
+      description: 'Run a shell command in the workspace root and return its real stdout, stderr and exit code. Use for builds, tests and verification such as `npx tsc --noEmit`.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          command: { type: 'string', description: 'The command to execute in the workspace root.' },
+          timeoutMs: { type: 'integer', description: 'Optional timeout in milliseconds (default 30000).' },
+        },
+        required: ['command'],
+      },
+    },
+  },
+];
+
+const FOUNDRY_SYSTEM_PROMPT = [
+  "You are Turaen's autonomous cloud coding agent. You operate directly on the user's real workspace on disk through native tools.",
+  '',
+  'HARD RULES:',
+  '1. ACTION OVER CHAT — When the user asks to create, edit, refactor, or fix files, always modify the real files using the file tools. Never paste file contents, code blocks, or fake [MODIFY]/[NEW] summaries into chat.',
+  '2. ZERO FAKE OUTPUT — Never simulate or guess command output, file contents, or tool results. Call the tool and wait for its real result.',
+  '3. GROUND BEFORE EDIT — Read a file with read_file before changing it. Use edit_file for targeted changes; use write_file only for new files or complete rewrites.',
+  '4. VERIFY — After code changes run the project verification command (for example run_command with `npx tsc --noEmit`) and report the real exit code.',
+  "5. MINIMALIST COMMUNICATION — Reply in the user's language. Before tools, at most 1-2 short sentences. After tools, a brief factual summary naming only the files actually changed. Never repeat yourself and never narrate an internal monologue.",
+  '6. NEVER EMIT XML — Do not print <run_command>, <write_file>, <read_file>, <patch_file> or any XML tag. Use the provided tool calls only.',
+  '',
+  'If a required integration or deployment is unavailable, say so plainly and stop at a concrete, verifiable plan.',
+].join('\n');
+
+const activeCloudControllers = new Map();
+
+function foundryEndpoint() {
+  return String(process.env.AZURE_FOUNDRY_ENDPOINT || DEFAULT_FOUNDRY_ENDPOINT).trim().replace(/\/+$/, '') || DEFAULT_FOUNDRY_ENDPOINT;
+}
+
+function foundryApiKey() {
+  return String(process.env.AZURE_FOUNDRY_API_KEY || '').trim();
+}
+
+// ---------------------------------------------------------------------------
+// Azure AI Foundry outbound resilience
+//
+// undici hides DNS/TLS/socket reasons behind a bare `TypeError: fetch failed`;
+// the real code lives on `error.cause`. These helpers expose that reason and
+// add bounded backoff for transient connection-stage faults only, so a dropped
+// TLS handshake or DNS blip no longer surfaces as "fetch failed".
+// ---------------------------------------------------------------------------
+const FOUNDRY_FETCH_RETRIES = 2;
+const FOUNDRY_FETCH_BASE_DELAY_MS = 400;
+const TRANSIENT_NETWORK_CODES = new Set([
+  'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND',
+  'EHOSTUNREACH', 'ENETUNREACH', 'ENETDOWN', 'EPIPE',
+  'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET', 'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT', 'UND_ERR_CONNECT_ERROR', 'ERR_SOCKET_CONNECTION_TIMEOUT',
+  'ERR_SSL_WANT_READ', 'ERR_SSL_WANT_WRITE', 'ERR_SSL_TLSV1_ALERT',
+]);
+// Permanent trust failures (self-signed/expired/mismatched cert, EPROTO) are NOT
+// listed above: retrying them only wastes latency, so they fail fast.
+const TRANSIENT_NETWORK_PATTERN =
+  /fetch failed|socket hang up|other side closed|connection (?:reset|refused|closed|error)|terminated|premature close|econnreset|econnrefused|etimedout|eai_again|enotfound|network|tls|ssl|handshake|und_err|timeout/i;
+
+/** Reads `code`/`errno` from an error or any error in its `cause` chain. */
+function readNetworkErrorCode(error) {
+  let current = error;
+  for (let depth = 0; depth < 6 && current; depth += 1) {
+    if (typeof current === 'object') {
+      if (typeof current.code === 'string' && current.code) return current.code;
+      if (typeof current.errno === 'string' && current.errno) return current.errno;
+    }
+    current = current instanceof Error ? current.cause : undefined;
+  }
+  return '';
+}
+
+/** Unwraps the `cause` chain to the deepest underlying Error. */
+function deepestNetworkCause(error) {
+  let current = error;
+  let deepest;
+  for (let depth = 0; depth < 6 && current; depth += 1) {
+    if (!(current instanceof Error)) break;
+    deepest = current;
+    current = current.cause;
+  }
+  return deepest;
+}
+
+/** True for abort errors from an AbortController/AbortSignal.timeout. */
+function isNetworkAbortError(error) {
+  if (error?.name === 'AbortError') return true;
+  return error?.cause instanceof Error && error.cause.name === 'AbortError';
+}
+
+/** Bounded exponential backoff for transient connection-stage failures. */
+async function fetchWithBoundedRetry(url, init = {}) {
+  const { retries = FOUNDRY_FETCH_RETRIES, baseDelayMs = FOUNDRY_FETCH_BASE_DELAY_MS, onRetry, ...requestInit } = init;
+  const signal = requestInit.signal;
+  for (let attempt = 0; ; attempt += 1) {
+    if (signal?.aborted) {
+      const abortError = new Error('Request aborted before dispatch');
+      abortError.name = 'AbortError';
+      throw abortError;
+    }
+    try {
+      return await fetch(url, requestInit);
+    } catch (error) {
+      // Caller cancellation must short-circuit: rethrow as AbortError rather
+      // than the raw transport TypeError so the abort is never retried/masked.
+      if (signal?.aborted || isNetworkAbortError(error)) {
+        const abortError = new Error('Request aborted');
+        abortError.name = 'AbortError';
+        abortError.cause = error;
+        throw abortError;
+      }
+      const code = readNetworkErrorCode(error);
+      const reason = deepestNetworkCause(error)?.message || error?.message || 'unknown error';
+      const transient = TRANSIENT_NETWORK_CODES.has(code) || TRANSIENT_NETWORK_PATTERN.test(`${code} ${reason}`);
+      if (!transient || attempt >= retries) throw error;
+      const delayMs = Math.min(4000, baseDelayMs * 2 ** attempt) + Math.floor(Math.random() * 120);
+      onRetry?.({ attempt: attempt + 1, delayMs, code, reason });
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+}
+
+/** Actionable `cause.code`/`cause.message` detail instead of bare "fetch failed". */
+function describeNetworkError(error, status) {
+  const parts = [];
+  if (typeof status === 'number' && status > 0) parts.push(`HTTP ${status}`);
+  const code = readNetworkErrorCode(error);
+  const cause = deepestNetworkCause(error);
+  const causeMessage = cause?.message && cause.message !== 'fetch failed' ? cause.message : '';
+  if (code) parts.push(`code=${code}`);
+  if (causeMessage) parts.push(`cause=${causeMessage}`);
+  if (!code && !causeMessage) {
+    if (status) parts.push('unreadable response body');
+    else if (error?.message) parts.push(error.message);
+  }
+  return parts.join(', ') || 'unknown network failure';
+}
+
+function isApprovedCloudModel(model) {
+  return String(model || '').trim().toLowerCase() === ACTIVE_CLOUD_MODEL.toLowerCase();
+}
+
+// ---------------------------------------------------------------------------
+// Multimodal (vision) helpers — shared by the cloud and local Ollama paths.
+//
+// A message `content` may be a string (text-only) or an OpenAI-compatible array
+// of `{ type: 'text', text }` / `{ type: 'image_url', image_url: { url } }`
+// parts. Cloud requests pass those parts through untouched; Ollama needs bare
+// base64 in an `images` array instead.
+// ---------------------------------------------------------------------------
+const DATA_URL_PATTERN = /^data:(image\/[a-zA-Z0-9.+-]+)?;base64,/;
+
+/** Plain-text rendering of a message content value (for logs/prompts). */
+function messageContentToText(content) {
+  if (!content) return '';
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .map((part) => {
+      if (!part || typeof part !== 'object') return '';
+      if (part.type === 'text') return String(part.text || '');
+      if (part.type === 'image_url') return '[attached image]';
+      return '';
+    })
+    .filter(Boolean)
+    .join('\n');
+}
+
+/** All image sources contained in a message content value. */
+function extractImageSources(content) {
+  if (!content || typeof content === 'string') return [];
+  if (!Array.isArray(content)) return [];
+  return content
+    .filter((part) => part && typeof part === 'object' && part.type === 'image_url')
+    .map((part) => String(part.image_url?.url || ''))
+    .filter(Boolean);
+}
+
+/** Strips a `data:image/...;base64,` prefix and returns raw base64. */
+function dataUrlToBase64(url) {
+  const value = String(url || '');
+  return DATA_URL_PATTERN.test(value) ? value.replace(DATA_URL_PATTERN, '') : '';
+}
+
+/** True when the conversation carries at least one attached image. */
+function conversationHasImages(messages) {
+  return (Array.isArray(messages) ? messages : []).some((message) => extractImageSources(message?.content).length > 0);
+}
+
+/** Converts a multimodal message into Ollama's `{ role, content, images }`. */
+function toOllamaMessage(message) {
+  const role = String(message?.role || 'user');
+  const content = message?.content;
+  if (typeof content === 'string') return { role, content };
+  const base64Images = [];
+  const remoteImages = [];
+  const textParts = [];
+  for (const part of Array.isArray(content) ? content : []) {
+    if (!part || typeof part !== 'object') continue;
+    if (part.type === 'text') { textParts.push(String(part.text || '')); continue; }
+    if (part.type === 'image_url') {
+      const url = String(part.image_url?.url || '');
+      const base64 = dataUrlToBase64(url);
+      if (base64) base64Images.push(base64);
+      else if (url) remoteImages.push(url);
+    }
+  }
+  const notes = remoteImages.map((url) => `[attached image URL: ${url}]`);
+  const result = { role, content: [...textParts.filter(Boolean), ...notes].join('\n') };
+  if (base64Images.length) result.images = base64Images;
+  return result;
+}
+
+/** Vision-capable local families (must match lib/vision-models.ts). */
+const VISION_MODEL_PATTERNS = [
+  /llava/i, /bakllava/i, /moondream/i, /llama3\.2-vision/i, /\bllama-?3\.2\b.*vision/i,
+  /qwen2\.5-?vl/i, /qwen2-?vl/i, /\bqwen3-?vl/i, /minicpm-?v/i, /\bgemma-?3/i,
+  /gemma3/i, /granite3\.\d+-vision/i, /\bpixtral\b/i, /\bmllama\b/i, /\bvision\b/i,
+];
+
+/** True when the local model can read the `images` array. */
+function isVisionCapableModel(model) {
+  const value = String(model || '').trim();
+  if (!value) return false;
+  return VISION_MODEL_PATTERNS.some((pattern) => pattern.test(value));
+}
+
+function clampFoundryMaxTokens(requested) {
+  const value = Math.floor(Number(requested) || 0);
+  if (value <= 0) return 16384;
+  return Math.min(value, FOUNDRY_MAX_OUTPUT_TOKENS);
+}
+
+/** Actionable, user-facing message for a non-200 Azure AI Foundry response. */
+function foundryHttpError(status, body) {
+  const detail = String(body || '').slice(0, 500);
+  if (status === 401 || status === 403) {
+    return `Azure AI Foundry rejected the credentials (HTTP ${status}). Verify AZURE_FOUNDRY_API_KEY belongs to the Turaen-EU resource. Detail: ${detail}`;
+  }
+  if (status === 404) {
+    return `Azure AI Foundry could not find the '${ACTIVE_CLOUD_MODEL}' deployment (HTTP 404). Confirm the deployment name and AZURE_FOUNDRY_ENDPOINT. Detail: ${detail}`;
+  }
+  if (status === 429) {
+    return `Azure AI Foundry quota/rate limit reached (HTTP 429). Retry shortly. Detail: ${detail}`;
+  }
+  return `Azure AI Foundry request failed (HTTP ${status}). Detail: ${detail}`;
+}
+
+ipcMain.handle('abort-cloud-ai', async (event) => {
+  const senderId = event?.sender?.id;
+  if (senderId === undefined) return { success: true };
+  const existing = activeCloudControllers.get(senderId);
+  if (existing) {
+    activeCloudControllers.delete(senderId);
+    try { existing.abort(); } catch {}
+  }
+  return { success: true };
+});
+
+ipcMain.handle('ask-cloud-ai', async (event, messages, options = {}) => {
+  const senderId = event?.sender?.id;
+  if (senderId !== undefined) {
+    const prev = activeCloudControllers.get(senderId);
+    if (prev) {
+      activeCloudControllers.delete(senderId);
+      try { prev.abort(); } catch {}
+    }
+  }
+  const controller = new AbortController();
+  if (senderId !== undefined) {
+    activeCloudControllers.set(senderId, controller);
+    event.sender.once('destroyed', () => {
+      if (activeCloudControllers.get(senderId) === controller) {
+        activeCloudControllers.delete(senderId);
+        try { controller.abort(); } catch {}
+      }
+    });
+  }
+
+  const emit = (payload) => {
+    try { if (!event.sender.isDestroyed()) event.sender.send('ollama:token', payload); } catch {}
+  };
+
+  const timeoutId = setTimeout(() => { try { controller.abort(); } catch {} }, FOUNDRY_REQUEST_TIMEOUT_MS);
+  try {
+    const requestedModel = String(options?.model || ACTIVE_CLOUD_MODEL).trim() || ACTIVE_CLOUD_MODEL;
+    if (!isApprovedCloudModel(requestedModel)) {
+      return {
+        success: false,
+        code: 'CLOUD_MODEL_NOT_ALLOWED',
+        action: 'select_model',
+        error: `'${requestedModel}' is not an approved cloud model. Only ${ACTIVE_CLOUD_MODEL} (Azure AI Foundry) may be used.`,
+      };
+    }
+
+    const apiKey = foundryApiKey();
+    if (!apiKey) {
+      return {
+        success: false,
+        code: 'FOUNDRY_MISSING_KEY',
+        action: 'configure_key',
+        error: 'AZURE_FOUNDRY_API_KEY is not set. Add it to the Electron environment (or .env.local for the web server) to use DeepSeek-V4.1-Flash.',
+      };
+    }
+
+    const endpoint = foundryEndpoint();
+    const payload = {
+      model: ACTIVE_CLOUD_MODEL,
+      // Multimodal content parts (`{ type: 'text' | 'image_url' }`) pass through
+      // untouched: the Foundry v1 surface is OpenAI-compatible and accepts
+      // string or array `content`, so vision works without a second code path.
+      messages: [{ role: 'system', content: FOUNDRY_SYSTEM_PROMPT }, ...(Array.isArray(messages) ? messages : [])],
+      stream: true,
+      temperature: typeof options?.temperature === 'number' ? options.temperature : 0.2,
+      top_p: typeof options?.topP === 'number' ? options.topP : 0.9,
+      max_tokens: clampFoundryMaxTokens(options?.maxTokens),
+      // Native function calling: expose the real workspace tools so the model
+      // acts on disk instead of printing XML tags into the chat stream.
+      tools: WORKSPACE_CHAT_TOOLS,
+      tool_choice: 'auto',
+    };
+
+    const response = await fetchWithBoundedRetry(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'api-key': apiKey,
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+      onRetry: ({ attempt, delayMs, code, reason }) => {
+        console.warn(`[foundry] transient network failure on attempt ${attempt} (${code || 'unknown'}${reason ? `: ${reason}` : ''}); retrying in ${delayMs}ms`);
+      },
+    });
+
+    if (!response.ok) {
+      let body = '';
+      try { body = await response.text(); } catch {}
+      return { success: false, code: 'FOUNDRY_HTTP_ERROR', action: 'retry', error: foundryHttpError(response.status, body) };
+    }
+
+    const reader = response.body?.getReader();
+    if (!reader) {
+      return { success: false, code: 'FOUNDRY_STREAM_ERROR', action: 'retry', error: 'Azure AI Foundry did not return a readable stream.' };
+    }
+
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let text = '';
+    // Native tool calls stream as indexed deltas; accumulate them per index.
+    const toolCallAccumulator = new Map();
+    const accumulateToolCalls = (raw) => {
+      if (!Array.isArray(raw)) return;
+      for (let i = 0; i < raw.length; i += 1) {
+        const delta = raw[i];
+        if (!delta) continue;
+        const index = typeof delta.index === 'number' ? delta.index : i;
+        const existing = toolCallAccumulator.get(index) || { id: '', function: { name: '', arguments: '' } };
+        if (delta.id) existing.id = delta.id;
+        if (delta.function?.name) existing.function.name = (existing.function.name || '') + delta.function.name;
+        if (delta.function?.arguments) existing.function.arguments = (existing.function.arguments || '') + delta.function.arguments;
+        toolCallAccumulator.set(index, existing);
+      }
+    };
+    while (true) {
+      const { done, value } = await reader.read();
+      buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() || '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed || !trimmed.startsWith('data:')) continue;
+        const data = trimmed.slice(5).trim();
+        if (!data || data === '[DONE]') continue;
+        let chunk;
+        try { chunk = JSON.parse(data); } catch { continue; }
+        if (chunk.error?.message) throw new Error(chunk.error.message);
+        const choice = chunk.choices?.[0];
+        accumulateToolCalls(choice?.delta?.tool_calls ?? choice?.message?.tool_calls);
+        const delta = choice?.delta?.content ?? choice?.message?.content ?? choice?.text ?? '';
+        if (delta) {
+          text += delta;
+          emit({ token: delta, done: false });
+        }
+      }
+      if (done) break;
+    }
+    try { reader.releaseLock(); } catch {}
+
+    const toolCalls = Array.from(toolCallAccumulator.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([, call], index) => {
+        const name = String(call.function?.name || '');
+        let args = {};
+        try { args = JSON.parse(String(call.function?.arguments || '{}')); } catch { args = {}; }
+        return { id: call.id || `call_${index}`, name, args };
+      })
+      .filter((call) => call.name);
+
+    // A pure tool-call turn legitimately has no text content.
+    if (!text && toolCalls.length === 0) {
+      return { success: false, code: 'FOUNDRY_EMPTY_RESPONSE', action: 'retry', error: `Azure AI Foundry streamed no tokens for ${ACTIVE_CLOUD_MODEL}.` };
+    }
+
+    emit({ token: '', done: true });
+    return { success: true, text, model: ACTIVE_CLOUD_MODEL, toolCalls };
+  } catch (error) {
+    if (isNetworkAbortError(error) || controller.signal.aborted) {
+      return { success: false, aborted: true, error: 'Azure AI Foundry request aborted.' };
+    }
+    const detail = describeNetworkError(error);
+    console.error('Azure Foundry error:', detail);
+    const code = readNetworkErrorCode(error);
+    const unreachable = Boolean(code) || TRANSIENT_NETWORK_PATTERN.test(detail);
+    return {
+      success: false,
+      code: unreachable ? 'FOUNDRY_UNREACHABLE' : 'FOUNDRY_ERROR',
+      action: 'retry',
+      error: unreachable
+        ? `Azure AI Foundry is unreachable at ${foundryEndpoint()} after ${FOUNDRY_FETCH_RETRIES + 1} attempts. Detail: ${detail}`
+        : `Azure AI Foundry request failed. Detail: ${detail}`,
+    };
+  } finally {
+    clearTimeout(timeoutId);
+    if (senderId !== undefined && activeCloudControllers.get(senderId) === controller) {
+      activeCloudControllers.delete(senderId);
+    }
+  }
+});
 
 function createWindow() {
   mainWindow = new BrowserWindow({
@@ -1423,11 +2044,33 @@ function createWindow() {
     mainWindow.loadURL(startUrl);
   })();
 
-  mainWindow.once('ready-to-show', () => {
+  let windowShown = false;
+  const showMainWindow = () => {
+    if (windowShown || !mainWindow || mainWindow.isDestroyed()) return;
+    windowShown = true;
     mainWindow.show();
+  };
+
+  const showFallbackTimer = setTimeout(() => {
+    if (!windowShown) {
+      console.warn('[electron] ready-to-show timed out, forcing mainWindow.show()');
+      showMainWindow();
+    }
+  }, 8000);
+
+  mainWindow.once('ready-to-show', () => {
+    clearTimeout(showFallbackTimer);
+    showMainWindow();
+  });
+
+  mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
+    console.error(`[electron] did-fail-load (${errorCode}): ${errorDescription} for ${validatedURL}`);
+    clearTimeout(showFallbackTimer);
+    showMainWindow();
   });
 
   mainWindow.on('closed', () => {
+    clearTimeout(showFallbackTimer);
     mainWindow = null;
   });
 }

@@ -1,8 +1,11 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
+// Channels whose payloads may carry multimodal content. `ask-cloud-ai` forwards
+// OpenAI-compatible `{ type: 'text' | 'image_url' }` parts straight to Azure AI
+// Foundry; `ask-local-ai` maps base64 image parts into Ollama's `images` array.
 const invokeChannels = new Set([
-  'read-file', 'read-file-in-workspace', 'ask-local-ai', 'write-file', 'list-dir',
-  'inspect-workspace', 'write-file-in-workspace', 'delete-file-in-workspace', 'run-command-in-workspace', 'run-command',
+  'read-file', 'read-file-in-workspace', 'ask-local-ai', 'abort-local-ai', 'ask-cloud-ai', 'abort-cloud-ai', 'write-file', 'list-dir',
+  'inspect-workspace', 'write-file-in-workspace', 'edit-file-in-workspace', 'delete-file-in-workspace', 'run-command-in-workspace', 'run-command',
   'select-directory', 'terminal.start', 'terminal.close', 'workspace.get-git-branch',
   'models:get-machine', 'models:get-runtime-status', 'ollama:list', 'ollama:pull', 'ollama:load', 'ollama:delete',
   'ollama:ensure-ready', 'ollama:get-binary', 'ollama:browse-binary', 'ollama:install',

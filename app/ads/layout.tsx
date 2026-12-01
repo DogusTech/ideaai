@@ -8,13 +8,7 @@ export const metadata: Metadata = {
 
 export default function AdsLayout({ children }: { children: React.ReactNode }) {
   return (
-    <div style={{ fontFamily: '"Google Sans Flex", "Google Sans", "Inter", sans-serif' }} className="min-h-screen bg-[#FDFDFD] text-slate-900">
-      <style dangerouslySetInnerHTML={{__html: `
-        @font-face {
-          font-family: 'Google Sans Flex';
-          src: local('Google Sans Flex'), local('Google Sans');
-        }
-      `}} />
+    <div style={{ fontFamily: "'Turaen Sans'" }} className="min-h-screen bg-[#FDFDFD] text-slate-900">
       <nav className="w-full flex items-center justify-between p-6 border-b border-gray-100 bg-white">
         <div className="flex items-center gap-2">
           <div className="w-8 h-8 bg-black text-white rounded-full flex items-center justify-center font-bold text-sm tracking-tighter">
