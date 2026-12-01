@@ -75,4 +75,12 @@ Thumbs.db
 *.avi
 ui_dataset.jsonl
 
+# Font design editor artifacts & font-tooling scratch files
+*.vfc
+public/fonts/TuraenSans.backup/
+scripts/__pycache__/
+scripts/_*.err
+scripts/_*.txt
+scripts/_*_tmp.py
+
 .ideaai/
