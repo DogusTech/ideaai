@@ -4,7 +4,7 @@ export const metadata: Metadata = {
   title: 'Turaen — Local-first autonomous engineering workspace',
   description:
     'Turaen is a local-first autonomous engineering workspace. Run real terminal commands, edit files, and queue overnight work on your own machine — with zero egress.',
-  alternates: { canonical: '/turaen' },
+  alternates: { canonical: '/' },
   openGraph: {
     type: 'website',
     title: 'Turaen — Local-first autonomous engineering workspace',

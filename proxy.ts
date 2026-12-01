@@ -131,6 +131,15 @@ export function proxy(request: NextRequest) {
         return NextResponse.rewrite(new URL(url.pathname, request.url))
       }
 
+      // Turaen landing page is the public root of turaen.com.
+      // The marketing page lives at /turaen; serve it for both `/` and `/turaen`.
+      if (url.pathname === '/') {
+        return NextResponse.rewrite(new URL('/turaen', request.url))
+      }
+      if (url.pathname === '/turaen' || url.pathname.startsWith('/turaen/')) {
+        return NextResponse.rewrite(new URL(url.pathname, request.url))
+      }
+
       // Allow public Turaen product, documentation, and content routes
       if (
         url.pathname === '/matrix-demo' ||
