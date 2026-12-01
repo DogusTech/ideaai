@@ -8,38 +8,38 @@ const STORE_URL =
 type IconProps = { className?: string };
 
 const MicrosoftIcon = ({ className }: IconProps) => (
-  <svg className={className} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+  <svg className={className} width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
     <path d="M11.4 11.4H2.6V2.6h8.8v8.8Zm10 0h-8.8V2.6h8.8v8.8Zm-10 10H2.6v-8.8h8.8v8.8Zm10 0h-8.8v-8.8h8.8v8.8Z" />
   </svg>
 );
 
 const ArrowRight = ({ className }: IconProps) => (
-  <svg className={className} viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+  <svg className={className} width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
     <path d="M4 10h12M11 5l5 5-5 5" />
   </svg>
 );
 
 const Check = ({ className }: IconProps) => (
-  <svg className={className} viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+  <svg className={className} width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
     <path d="M4.5 10.5 8 14l7.5-8" />
   </svg>
 );
 
 const Plus = ({ className }: IconProps) => (
-  <svg className={className} viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden="true">
+  <svg className={className} width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden="true">
     <path d="M10 4.5v11M4.5 10h11" />
   </svg>
 );
 
 const SearchIcon = ({ className }: IconProps) => (
-  <svg className={className} viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+  <svg className={className} width="12" height="12" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
     <circle cx="9" cy="9" r="5.5" />
     <path d="M13.5 13.5 17 17" strokeLinecap="round" />
   </svg>
 );
 
 const MoreDots = ({ className }: IconProps) => (
-  <svg className={className} viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+  <svg className={className} width="14" height="14" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
     <circle cx="10" cy="4.4" r="1.5" />
     <circle cx="10" cy="10" r="1.5" />
     <circle cx="10" cy="15.6" r="1.5" />
@@ -47,39 +47,39 @@ const MoreDots = ({ className }: IconProps) => (
 );
 
 const FolderIcon = ({ className }: IconProps) => (
-  <svg className={className} viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" aria-hidden="true">
+  <svg className={className} width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" aria-hidden="true">
     <path d="M3 5.5A1.5 1.5 0 0 1 4.5 4h3l1.5 1.8h6A1.5 1.5 0 0 1 16.5 7v7A1.5 1.5 0 0 1 15 15.5H4.5A1.5 1.5 0 0 1 3 14z" />
   </svg>
 );
 
 const MoonIcon = ({ className }: IconProps) => (
-  <svg className={className} viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+  <svg className={className} width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
     <path d="M15 11.5A5.5 5.5 0 0 1 8.5 5a5.5 5.5 0 1 0 6.5 6.5Z" />
   </svg>
 );
 
 const SparkleIcon = ({ className }: IconProps) => (
-  <svg className={className} viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+  <svg className={className} width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
     <path d="M10 3.5 11 7l3.5 1L11 9l-1 3.5L9 9 5.5 8 9 7z" />
     <path d="M15.5 12.5l.5 1.5 1.5.5-1.5.5-.5 1.5-.5-1.5-1.5-.5 1.5-.5z" />
   </svg>
 );
 
 const BriefcaseIcon = ({ className }: IconProps) => (
-  <svg className={className} viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" aria-hidden="true">
+  <svg className={className} width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" aria-hidden="true">
     <rect x="3" y="6" width="14" height="9.5" rx="1.6" />
     <path d="M7 6V5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v1" />
   </svg>
 );
 
 const TerminalIcon = ({ className }: IconProps) => (
-  <svg className={className} viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+  <svg className={className} width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
     <path d="M5 7l3 3-3 3M11 13h4" />
   </svg>
 );
 
 const ArrowUpIcon = ({ className }: IconProps) => (
-  <svg className={className} viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+  <svg className={className} width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
     <path d="M10 16V4M5 9l5-5 5 5" />
   </svg>
 );

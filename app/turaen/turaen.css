@@ -68,6 +68,22 @@
   box-sizing: border-box;
 }
 
+/* ---------------------------------------------------------------------------
+   SVG guardrails. Every inline icon on this page must stay small and never
+   blow up. The width/height attributes are set on each <svg> in page.tsx, and
+   these rules make it impossible for any icon to grow past a sane bound even
+   if a utility class is missed. The default is 1em so an icon inherits the
+   current font size until a more specific rule sizes it.
+   --------------------------------------------------------------------------- */
+.turaen-landing svg {
+  display: block;
+  width: 1em;
+  height: 1em;
+  max-width: 100%;
+  max-height: 100%;
+  flex-shrink: 0;
+}
+
 .turaen-landing__wrap {
   max-width: 1160px;
   margin: 0 auto;
@@ -125,6 +141,11 @@
   padding: 0 12px;
   font-size: 13px;
   font-weight: 500;
+  color: var(--tl-muted);
+  text-decoration: none;
+  border-radius: var(--tl-r-sm);
+  transition: color 140ms ease, background-color 140ms ease;
+}
 
 /* Buttons */
 .tl-btn {
@@ -252,12 +273,6 @@
   margin-top: 14px;
   font-size: 12.5px;
   color: var(--tl-subtle);
-}
-
-  color: var(--tl-muted);
-  text-decoration: none;
-  border-radius: var(--tl-r-sm);
-  transition: color 140ms ease, background-color 140ms ease;
 }
 
 .tl-nav__link:hover {
