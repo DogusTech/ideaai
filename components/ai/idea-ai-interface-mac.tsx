@@ -1,4 +1,4 @@
-﻿"use client"
+"use client"
 
 import React, { useState, useEffect, useRef, useCallback, useMemo } from "react"
 import { motion, AnimatePresence } from "framer-motion"
@@ -19,7 +19,7 @@ import { NightShiftPanel } from "./night-shift-panel"
 import { TuraenLogo } from "@/components/brand/turaen-logo"
 import { CommandPalette } from "./command-palette"
 import { UpgradeModal } from "./upgrade-modal"
-import { canAttachFiles, getPlanState, hasUnlimitedQuota, isPro, nextPlanName, requiresProForModel, requiresProForSlashCommand, savePlanState, type PlanState } from "@/lib/plan-entitlements"
+import { canAttachFiles, FREE_MONTHLY_QUOTA_UNITS, getPlanState, hasUnlimitedQuota, isPro, nextPlanName, requiresProForModel, requiresProForSlashCommand, requestQuotaCost, savePlanState, type PlanState } from "@/lib/plan-entitlements"
 import { LOCAL_OLLAMA_LARGE_NUM_CTX, LOCAL_OLLAMA_NUM_CTX, packLocalConversation, truncateLocalText } from "@/lib/local-context"
 import { formatAgentReplyForChat, planActiveIndex, sanitizeAgentChatContent, toAgentModelReply, type AgentModelReply, type ParsedAgentReply } from "@/lib/agent-reply"
 import { stripToolXml } from "@/lib/agent-tools"
@@ -29,10 +29,18 @@ import {
   ALLOWED_CLOUD_MODEL,
   ALLOWED_CLOUD_MODEL_LABEL,
   AZURE_FOUNDRY_PARAMETER_COUNT,
+  AZURE_RESPONSES_MODEL,
+  AZURE_RESPONSES_MODEL_LABEL,
+  isAstraModel,
   isAzureFoundryModel,
 } from "@/lib/model-capabilities"
 import { buildRepoMap, renderRepoMapSection, type RepoMap } from "@/lib/repo-map"
 import { getContextBudget, packConversationByTier, type ContextBudget } from "@/lib/context-budget"
+import { sanitizeToolMessageOrder } from "@/lib/tool-message-sanitizer"
+import { migrateLegacyStorage, readStorage, writeStorage } from "@/lib/storage-keys"
+import { persistJsonSafe, sanitizeChatMessagesForStorage, setItemSafe } from "@/lib/chat-persistence"
+import { replaceAcrossLineEndings } from "@/lib/line-endings"
+
 import { GPU_MODEL_LABEL, GPU_PRIVACY_BADGE, GPU_PROVIDER_KEY } from "@/lib/gpu-metering"
 import { runVerificationGate, detectVerificationCommand, MAX_REPAIR_PASSES, type VerificationGateResult } from "@/lib/verification-gate"
 import { createTaskCheckpoint, loadTaskCheckpoint, saveTaskCheckpoint, clearTaskCheckpoint, type TaskCheckpoint, type TaskStep, finalizeCheckpoint } from "@/lib/task-state"
@@ -41,6 +49,7 @@ import { noMatchError, invalidPatchError, type ToolError } from "@/lib/agent-too
 import { startStripeCheckout } from "@/lib/stripe-billing"
 import { GetStartedGate } from "./get-started-gate"
 import { DEFAULT_THINKING_DEPTH, applyThinkingDepthToMessages, normalizeThinkingDepth, thinkingDepthMaxTokens, type ThinkingDepth } from "@/lib/thinking-depth"
+import { readStoredTheme, subscribeToSystemTheme } from "@/lib/theme"
 
 // ==========================================
 // BESPOKE MINIMALIST SVG ICONS
@@ -65,6 +74,14 @@ const TerminalIcon = ({ className = "w-4 h-4" }: { className?: string }) => (
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className={className}>
     <polyline points="4 17 10 11 4 5" />
     <line x1="12" x2="20" y1="19" y2="19" />
+  </svg>
+)
+
+/** Stop/cancel glyph shown on the send control while a turn is active. */
+const StopCircleIcon = ({ className = "w-4 h-4" }: { className?: string }) => (
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className={className}>
+    <circle cx="12" cy="12" r="9" />
+    <rect x="9" y="9" width="6" height="6" rx="1" fill="currentColor" stroke="none" />
   </svg>
 )
 
@@ -117,6 +134,27 @@ function normalizeApprovalMode(value: string | null | undefined) {
 
 let messageIdCounter = 0
 
+/**
+ * Maps the composer's thinking depth onto the reasoning effort the `/api/chat`
+ * route forwards to GPT-6.2 Astra (`low` | `medium` | `high`).
+ *
+ * `none` collapses onto `undefined` and `extraHigh` onto `high`; non-Astra
+ * models ignore the field entirely, so this is always safe to send.
+ */
+function astraReasoningEffort(depth: ThinkingDepth): "low" | "medium" | "high" | undefined {
+  switch (depth) {
+    case "low":
+      return "low"
+    case "medium":
+      return "medium"
+    case "high":
+    case "extraHigh":
+      return "high"
+    default:
+      return undefined
+  }
+}
+
 function createMessageId() {
   return `message-${Date.now()}-${messageIdCounter++}-${Math.random().toString(36).slice(2, 8)}`
 }
@@ -140,6 +178,19 @@ function toModelMessage(message: ChatMessage): { role: string; content: string |
 /** Maps a whole conversation into multimodal model messages. */
 function toModelMessages(messages: ChatMessage[]) {
   return messages.map(toModelMessage)
+}
+
+/**
+ * Bounds a whole session list before persistence: caps each session's messages
+ * and keeps only the most recent sessions. Prevents an old session holding a
+ * multi-megabyte tool dump from exhausting the `localStorage` budget.
+ */
+const MAX_PERSISTED_SESSIONS = 30
+function sanitizeChatSessionsForStorage(sessions: ChatSession[]): ChatSession[] {
+  return sessions.slice(0, MAX_PERSISTED_SESSIONS).map((session) => ({
+    ...session,
+    messages: sanitizeChatMessagesForStorage(session.messages as unknown as Array<{ content?: string; [key: string]: unknown }>) as unknown as ChatMessage[],
+  }))
 }
 
 function normalizeMessages(messages: ChatMessage[]) {
@@ -203,15 +254,16 @@ const slashCommands = [
   { command: "/clear", description: "Clear current chat session", icon: Eraser },
 ]
 
-const CHAT_HISTORY_KEY = "ideaai_chat_history"
-const CURRENT_CHAT_KEY = "ideaai_current_chat"
-const LAST_PROJECT_KEY = "ideaai_last_active_project"
+const CHAT_HISTORY_KEY = "turaen_chat_history"
+const CURRENT_CHAT_KEY = "turaen_current_chat"
+const LAST_PROJECT_KEY = "turaen_last_active_project"
 
 function readStoredJson<T>(key: string, fallback: T): T {
-  if (typeof window === "undefined") return fallback
+  // Canonical `turaen_*` key first, migrating any legacy `ideaai_*` value forward.
+  const value = readStorage(key)
+  if (value === null) return fallback
   try {
-    const value = localStorage.getItem(key)
-    return value ? (JSON.parse(value) as T) : fallback
+    return JSON.parse(value) as T
   } catch {
     return fallback
   }
@@ -269,6 +321,16 @@ const MAX_TURNS_PER_RUN_COMPACT = 10
 const MAX_TURNS_PER_RUN_CAPABLE = 25
 const WALL_CLOCK_TIMEOUT_MS = 180_000
 const PER_ACTION_RETRY_CAP = 3
+// Duplicate tool-call breaker: if the model keeps re-reading the same file range
+// turn after turn it burns context and stalls. After this many consecutive
+// all-duplicate turns the loop breaks and forces a final answer.
+const DUPLICATE_TOOL_STREAK_LIMIT = 3
+// Large-file chunk cap: a `read_file` without explicit bounds on a big file is
+// auto-capped by the main process (first 350 lines + a paging footer) so it can
+// never overflow the context window. The auto-window size is mirrored here so the
+// duplicate guard can recognize the same auto-windowed read on a repeat.
+const READ_FILE_AUTO_CHUNK_WINDOW = 350
+const DUPLICATE_READ_MESSAGE = "Already inspected this exact file range earlier in this run. Do not re-read it; use the contents already in context (or request a specific unread line range) and proceed directly to your analysis or edits."
 
 const AMERICAN_ENGLISH_INSTRUCTION = "Always respond in clear, concise American English unless the user explicitly requests another language."
 
@@ -370,6 +432,20 @@ export function IdeaAIInterfaceMac() {
   const [authLoading, setAuthLoading] = useState(true)
   /** Why the auth gate was opened (e.g. "run an AI task", "pay an invoice"). */
   const [authGateReason, setAuthGateReason] = useState<string | null>(null)
+  /**
+   * When true, the main area shows the fresh welcome/landing view (greeting +
+   * quick starters) instead of jumping straight into the last conversation.
+   * A fresh app launch starts here; opening a session or sending a prompt
+   * clears it, and "New Session" restores it.
+   */
+  const [freshWelcome, setFreshWelcome] = useState(true)
+  /** Reveals the recent-sessions list from the welcome screen on demand. */
+  const [showRecentSessions, setShowRecentSessions] = useState(false)
+  /**
+   * Prompt count for the current guest session. Guests may send exactly ONE
+   * prompt; the second attempt is blocked and opens the Get Started gate.
+   */
+  const [guestPromptCount, setGuestPromptCount] = useState(0)
   /** Thinking depth passed with every request (None / Low / Medium / High). */
   const [thinkingDepth, setThinkingDepth] = useState<ThinkingDepth>(DEFAULT_THINKING_DEPTH)
 
@@ -492,7 +568,10 @@ export function IdeaAIInterfaceMac() {
   const workspaceRoot = activeProject?.files[0] || ""
 
   useEffect(() => {
-    setApprovalMode(normalizeApprovalMode(localStorage.getItem("ideaai_approval")))
+    // Migrate every legacy `ideaai_*` key to its canonical `turaen_*` counterpart
+    // once on boot, then read the approval mode from the canonical key.
+    migrateLegacyStorage()
+    setApprovalMode(normalizeApprovalMode(readStorage("turaen_approval")))
   }, [])
 
   useEffect(() => {
@@ -535,6 +614,24 @@ export function IdeaAIInterfaceMac() {
     return true
   }, [isAuthenticated, plan.localEntitlement])
 
+  /**
+   * Guest prompt gate. Guests (`guest` / unauthenticated) may send exactly ONE
+   * prompt per session. On the 2nd attempt this blocks execution and opens the
+   * Get Started gate. Authenticated and local-dev users are never limited.
+   *
+   * Returns true when the caller should STOP (blocked) and false when the
+   * prompt may proceed.
+   */
+  const guardGuestPrompt = useCallback((): boolean => {
+    if (isAuthenticated || plan.localEntitlement) return false
+    if (guestPromptCount >= 1) {
+      setAuthGateReason("keep building — create a free account to continue")
+      return true
+    }
+    setGuestPromptCount((count) => count + 1)
+    return false
+  }, [isAuthenticated, plan.localEntitlement, guestPromptCount])
+
   /** Dismisses the gate and lets the user continue as a guest for this session. */
   const continueAsGuest = useCallback(() => {
     setAuthGateReason(null)
@@ -547,6 +644,8 @@ export function IdeaAIInterfaceMac() {
     setUserName(account.displayName || account.email?.split("@")[0] || "User")
     setIsAuthenticated(true)
     setAuthGateReason(null)
+    // Signed-in users are never bound by the 1-prompt guest limit.
+    setGuestPromptCount(0)
   }, [])
 
   useEffect(() => {
@@ -559,8 +658,10 @@ export function IdeaAIInterfaceMac() {
   useEffect(() => {
     let isMounted = true
     const params = new URLSearchParams(window.location.search)
-    if (params.get("upgrade") !== "success" || !params.get("session_id")) return
-    void fetch(`/api/billing/confirm?session_id=${encodeURIComponent(params.get("session_id") || "")}`, { cache: "no-store" })
+    const isSuccess = params.get("checkout") === "success" || params.get("upgrade") === "success"
+    const sessionId = params.get("session_id")
+    if (!isSuccess || !sessionId) return
+    void fetch(`/api/billing/confirm?session_id=${encodeURIComponent(sessionId)}`, { cache: "no-store" })
       .then((response) => response.json())
       .then(async (result) => {
         if (!result?.success) throw new Error(result?.error || "Payment confirmation failed.")
@@ -575,6 +676,38 @@ export function IdeaAIInterfaceMac() {
         if (isMounted) setError(new Error(confirmationError instanceof Error ? confirmationError.message : "Payment confirmation failed."))
       })
     return () => { isMounted = false }
+  }, [])
+
+  // Payment cancelled — return cleanly to the workspace/billing state without
+  // resetting the session, and strip the Stripe query params from the URL.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search)
+    if (params.get("upgrade") === "cancelled" || params.get("checkout") === "canceled") {
+      setSettingsTab("provider-account")
+      window.history.replaceState({}, "", window.location.pathname)
+    }
+  }, [])
+
+  // Desktop entitlement refresh: when the Electron app regains focus (e.g. the
+  // user returns from Stripe Checkout opened in their external browser), re-read
+  // the plan so Pro unlocks without a manual reload.
+  useEffect(() => {
+    const bridge = (window as Window & { electronAPI?: { on?: (channel: string, cb: () => void) => () => void } }).electronAPI
+    if (!bridge?.on) return
+    let isMounted = true
+    const unsubscribe = bridge.on("app:focus", () => {
+      void getPlanState().then((state) => { if (isMounted) setPlan(state) })
+      // Re-confirm a just-completed checkout session if one is still in the URL.
+      const params = new URLSearchParams(window.location.search)
+      const sessionId = params.get("session_id")
+      if ((params.get("checkout") === "success" || params.get("upgrade") === "success") && sessionId) {
+        void fetch(`/api/billing/confirm?session_id=${encodeURIComponent(sessionId)}`, { cache: "no-store" })
+          .then(() => getPlanState())
+          .then((state) => { if (isMounted) setPlan(state) })
+          .catch(() => undefined)
+      }
+    })
+    return () => { isMounted = false; try { unsubscribe?.() } catch { /* noop */ } }
   }, [])
   useEffect(() => {
     const handleShortcut = (event: KeyboardEvent) => {
@@ -683,7 +816,7 @@ export function IdeaAIInterfaceMac() {
   const setExecutionMode = (mode: string) => {
     const normalized = normalizeApprovalMode(mode)
     setApprovalMode(normalized)
-    localStorage.setItem("ideaai_approval", normalized)
+    writeStorage("turaen_approval", normalized)
     setApprovalMenuOpen(false)
   }
 
@@ -820,6 +953,16 @@ export function IdeaAIInterfaceMac() {
 5. SELF-CHECK — Confirm every import matches its type, every prop/state behavior implemented, \`npx tsc --noEmit\` passes with 0 errors.
 6. VERIFICATION GATE — After file changes, run \`npx tsc --noEmit --pretty false\`. If it fails, read errors, repair, re-verify. Max ${MAX_REPAIR_PASSES} repair passes. TASK_BLOCKED if still failing.`
 
+    // Shared execution loop that keeps every model grounded: inspect → plan →
+    // surgically edit → verify. Injected into the system prompt so the agent
+    // never edits blind, never over-writes, and never claims unverified success.
+    const executionLoop = `EXECUTION LOOP (follow in order, every task):
+1. INSPECT — List the relevant files and <read_file> the exact regions you will touch BEFORE writing anything. Read surrounding imports/usages so edits match existing conventions.
+2. PLAN — State a short, concrete plan naming the exact files and the change per file. When native plan tools exist, emit plan_steps.
+3. EDIT SURGICALLY — Prefer the smallest possible <patch_file> over a full <write_file>. Preserve surrounding style, indentation, and imports. Never reformat unrelated code.
+4. VERIFY — Run \`npx tsc --noEmit --pretty false\`. If it fails, read the diagnostics, repair the precise file, and re-verify.
+5. SUMMARIZE — End with a brief factual summary: files changed (with +additions/−deletions) and the verification exit code.`
+
     const systemPrompt = {
       role: "system",
       content: `You are Turaen, an autonomous coding agent acting directly on the user's real workspace on disk.
@@ -829,7 +972,13 @@ PROJECT BRAND: ${activeBrand}
 HARD RULES:
 - ACTION OVER CHAT — When asked to create, edit, refactor, or fix files, always modify the real files with the file tools. Never paste file contents, code blocks, or fake [MODIFY]/[NEW] summaries into chat.
 - ZERO FAKE OUTPUT — Never simulate or guess command output, file contents, or tool results. Call the tool and wait for the real result.
+- READ BEFORE WRITE — Always inspect the relevant files and check surrounding imports/usages before editing. Never edit a file you have not read.
+- SURGICAL EDITS — Make the smallest correct change. Prefer targeted patches; preserve style and never touch unrelated code.
+- VERIFY BEFORE DONE — Never claim completion until \`npx tsc --noEmit\` passes with 0 errors (or the requested check succeeds).
 - MINIMALIST COMMUNICATION — Reply in the user's language with calm, concise, direct updates: 1-2 short sentences before tool calls, then a brief factual summary of the files actually changed. Never repeat yourself.
+
+${executionLoop}
+
 ${isCompact ? compactRules : capableRules}
 
 ${repoMapSection}
@@ -870,6 +1019,11 @@ ${truncateLocalText(tree, LOCAL_WORKSPACE_TREE_TOKEN_BUDGET)}`,
     const toolActivity: ToolActivityEntry[] = []
     const executedCommands: string[] = []
     const actionAttempts = new Map<string, number>()
+    // Duplicate tool-call guard state for THIS run. `seenReadSignatures` holds
+    // normalized `read_file|path|start-end` keys so the exact same file range is
+    // never re-read (and never re-billed to context) twice in one run.
+    const seenReadSignatures = new Set<string>()
+    let consecutiveDuplicateTurns = 0
     const hardStartTime = Date.now()
     let turnsRemaining = maxTurns
     let verificationResult: VerificationGateResult | null = null
@@ -951,6 +1105,54 @@ ${truncateLocalText(tree, LOCAL_WORKSPACE_TREE_TOKEN_BUDGET)}`,
       resetInactivityTimer(activeRunIdRef.current)
     }
 
+    /** Normalized signature used to detect duplicate reads within one run. */
+    const readSignature = (relativePath: string, startLine?: number, endLine?: number) =>
+      `read_file|${relativePath.toLowerCase()}|${startLine ?? 1}-${endLine ?? "eof"}`
+
+    /**
+     * Reads a workspace file for the agent with two hard guardrails:
+     *  1) Duplicate guard — an exact (path, start-line, end-line) re-read in the
+     *     same run returns a short "already inspected" message instead of the
+     *     file body, so context is never re-billed.
+     *  2) Large-file chunk cap — an unbounded read of a big file is auto-capped
+     *     by the main process to the first READ_FILE_AUTO_CHUNK_WINDOW lines plus
+     *     a paging footer, so it can never overflow the model's context window.
+     * Returns the tool content plus whether this call was a duplicate.
+     */
+    const readWorkspaceFileForAgent = async (
+      relativePath: string,
+      startLine?: number,
+      endLine?: number,
+    ): Promise<{ content: string; duplicate: boolean; success: boolean; error?: string }> => {
+      const signature = readSignature(relativePath, startLine, endLine)
+      if (seenReadSignatures.has(signature)) {
+        return { content: DUPLICATE_READ_MESSAGE, duplicate: true, success: true }
+      }
+      // Main-process windowing: pass explicit bounds so a bounded read of a large
+      // file stays cheap; an unbounded read is auto-capped there (first 350 lines
+      // + paging footer) so it can never overflow the context window.
+      const result = await AgentBridge.readFileInWorkspace(workspaceRoot, relativePath, { startLine, endLine })
+      if (!result.success) {
+        return { content: `ERROR: ${result.error}`, duplicate: false, success: false, error: result.error }
+      }
+      const content = String(result.content || "")
+      // A bounded read returns a raw slice from the main process; annotate it with
+      // absolute line numbers so the model can reason about positions in the file.
+      if (startLine !== undefined || endLine !== undefined) {
+        const s = Math.max(1, startLine || 1)
+        const numbered = content.split(/\r?\n/).map((line, i) => `${s + i}: ${line}`).join("\n")
+        seenReadSignatures.add(signature)
+        return { content: numbered, duplicate: false, success: true }
+      }
+      // Unbounded read: mark both the plain signature and the auto-window
+      // signature so an immediate identical re-read is caught as a duplicate.
+      seenReadSignatures.add(signature)
+      if (content.includes("[Showing lines 1-")) {
+        seenReadSignatures.add(readSignature(relativePath, 1, READ_FILE_AUTO_CHUNK_WINDOW))
+      }
+      return { content, duplicate: false, success: true }
+    }
+
 /** Handles the `list_files` and `run_command` native tools. */
     const executeNativeSideTool = async (
       call: NonNullable<AgentModelReply["toolCalls"]>[number],
@@ -996,27 +1198,24 @@ ${truncateLocalText(tree, LOCAL_WORKSPACE_TREE_TOKEN_BUDGET)}`,
      */
     const executeNativeToolCalls = async (
       calls: NonNullable<AgentModelReply["toolCalls"]>,
-    ): Promise<{ results: WorkspaceToolResult[]; touchedFiles: boolean }> => {
+    ): Promise<{ results: WorkspaceToolResult[]; touchedFiles: boolean; duplicateReads: number; readAttempts: number }> => {
       const results: WorkspaceToolResult[] = []
       let touchedFiles = false
+      let duplicateReads = 0
+      let readAttempts = 0
       for (const call of calls) {
         const args = (call.args || {}) as Record<string, unknown>
         const rawPath = typeof args.path === "string" ? args.path : ""
         const relativePath = rawPath.replace(/^\/?workspace\/+/i, "").replace(/^\/+/, "").trim()
         if (call.name === "read_file") {
+          readAttempts += 1
           const startLine = typeof args.startLine === "number" ? args.startLine : undefined
           const endLine = typeof args.endLine === "number" ? args.endLine : undefined
-          const result = await AgentBridge.readFileInWorkspace(workspaceRoot, relativePath)
-          let content = result.success ? String(result.content || "") : `ERROR: ${result.error}`
-          if (result.success && (startLine !== undefined || endLine !== undefined)) {
-            const lines = content.split(/\r?\n/)
-            const s = Math.max(1, startLine || 1)
-            const e = Math.min(lines.length, endLine !== undefined ? endLine : lines.length)
-            content = lines.slice(s - 1, e).map((line, i) => `${s + i}: ${line}`).join("\n")
-          }
-          results.push({ path: relativePath, content })
-          toolActivity.push({ type: "read", path: relativePath })
-          appendTrajectoryStep({ modelName: selectedModel, modelTier: modelCapability.tier, tool: "read_file", toolInput: { path: relativePath, startLine, endLine }, toolOutput: { success: result.success }, latencyMs: 0, tokenEstimate: { input: 0, output: estimateTrajectoryTokens(content) }, verificationExitCode: null, ok: result.success, error: result.success ? undefined : result.error })
+          const read = await readWorkspaceFileForAgent(relativePath, startLine, endLine)
+          if (read.duplicate) duplicateReads += 1
+          results.push({ path: relativePath, content: read.content })
+          toolActivity.push({ type: "read", path: relativePath, detail: read.duplicate ? "duplicate" : undefined })
+          appendTrajectoryStep({ modelName: selectedModel, modelTier: modelCapability.tier, tool: "read_file", toolInput: { path: relativePath, startLine, endLine }, toolOutput: { success: read.success, duplicate: read.duplicate }, latencyMs: 0, tokenEstimate: { input: 0, output: estimateTrajectoryTokens(read.content) }, verificationExitCode: null, ok: read.success, error: read.error })
         } else if (call.name === "write_file") {
           const content = typeof args.content === "string" ? args.content : ""
           await writeAgentFile(relativePath, content)
@@ -1033,14 +1232,15 @@ ${truncateLocalText(tree, LOCAL_WORKSPACE_TREE_TOKEN_BUDGET)}`,
           }
           const previous = await AgentBridge.readFileInWorkspace(workspaceRoot, relativePath)
           const before = previous.success ? String(previous.content || "") : ""
-          if (!search || !before.includes(search)) {
+          const patched = search ? replaceAcrossLineEndings(before, search, replace) : null
+          if (!search || patched === null) {
             actionAttempts.set(key, attempt + 1)
             const err = noMatchError(relativePath, search, before, attempt + 1)
             results.push({ path: `edit: ${relativePath}`, content: `${err.message}\n${err.hint || ""}`.trim() })
             continue
           }
           actionAttempts.set(key, 0)
-          await writeAgentFile(relativePath, before.replace(search, replace))
+          await writeAgentFile(relativePath, patched)
           touchedFiles = true
           results.push({ path: relativePath, content: `Edited ${relativePath} (1 replacement).` })
         } else if (call.name === "list_files" || call.name === "run_command") {
@@ -1051,11 +1251,23 @@ ${truncateLocalText(tree, LOCAL_WORKSPACE_TREE_TOKEN_BUDGET)}`,
           results.push({ path: call.name, content: `ERROR: unknown tool \`${call.name}\`.` })
         }
       }
-      return { results, touchedFiles }
+      return { results, touchedFiles, duplicateReads, readAttempts }
     }
+    // Snapshot the abort signal for THIS run. If the user hits Stop, an inactivity
+    // timeout, or the wall-clock timeout fires, the signal aborts and the loop
+    // stops driving the model/disk instead of running on after the UI gave up.
+    const runAbortSignal = abortControllerRef.current?.signal
+    const isRunCancelled = () => Boolean(runAbortSignal?.aborted)
+
     for (let round = 0; round < maxTurns && turnsRemaining > 0; round += 1) {
       turnsRemaining -= 1
       verificationResults = []
+
+      // Cooperative cancellation guard (Stop / timeout).
+      if (isRunCancelled()) {
+        phaseLog.push("Run cancelled — stopping.")
+        break
+      }
 
       // Wall-clock hard guardrail.
       if (Date.now() - hardStartTime > WALL_CLOCK_TIMEOUT_MS) {
@@ -1063,7 +1275,7 @@ ${truncateLocalText(tree, LOCAL_WORKSPACE_TREE_TOKEN_BUDGET)}`,
         break
       }
 
-      const packedConversation = packConversationByTier(conversation, modelCapability)
+      const packedConversation = sanitizeToolMessageOrder(packConversationByTier(conversation, modelCapability))
       const modelReply = await requestModel(packedConversation)
       finalText = modelReply.loopText
       lastReply = modelReply.parsed
@@ -1101,6 +1313,19 @@ ${truncateLocalText(tree, LOCAL_WORKSPACE_TREE_TOKEN_BUDGET)}`,
       const nativeToolCalls = Array.isArray(modelReply.toolCalls) ? modelReply.toolCalls : []
       if (nativeToolCalls.length > 0) {
         const nativeResults = await executeNativeToolCalls(nativeToolCalls)
+        // Circuit breaker: count consecutive turns where EVERY tool call was a
+        // duplicate read (no real progress). Real work resets the streak.
+        const allDuplicates = nativeResults.readAttempts > 0 && nativeResults.duplicateReads === nativeToolCalls.length
+        consecutiveDuplicateTurns = allDuplicates && !nativeResults.touchedFiles ? consecutiveDuplicateTurns + 1 : 0
+        if (consecutiveDuplicateTurns >= DUPLICATE_TOOL_STREAK_LIMIT) {
+          phaseLog.push(`Stopped after ${consecutiveDuplicateTurns} duplicate tool-call turns.`)
+          conversation = [
+            ...conversation,
+            { role: "assistant", content: finalText },
+            { role: "user", content: "[CIRCUIT BREAKER] You have repeated the same tool calls ${DUPLICATE_TOOL_STREAK_LIMIT} turns in a row without making progress. Stop calling tools now and reply with a concise final summary of what you have found so far and the concrete next step for the user." },
+          ]
+          break
+        }
         if (nativeResults.touchedFiles) {
           const verify = await AgentBridge.runCommandInWorkspace(workspaceRoot, "npx tsc --noEmit --pretty false")
           verificationResults.push({ path: "verification: workspace", content: `npx tsc --noEmit --pretty false\nexit=${verify.success ? "0" : "1"}\n${String(verify.stdout || "").slice(-LOCAL_VERIFICATION_CHAR_LIMIT)}\n${String(verify.stderr || verify.error || "").slice(-LOCAL_VERIFICATION_CHAR_LIMIT)}` })
@@ -1133,42 +1358,63 @@ ${truncateLocalText(tree, LOCAL_WORKSPACE_TREE_TOKEN_BUDGET)}`,
 
       const toolResults: WorkspaceToolResult[] = []
       let remainingToolChars = contextBudget.maxToolResultsTotalChars
+      let xmlReadAttempts = 0
+      let xmlDuplicateReads = 0
       for (const match of reads.slice(0, 4)) {
         const relativePath = match[1].trim()
         const startLine = match[2] ? parseInt(match[2], 10) : undefined
         const endLine = match[3] ? parseInt(match[3], 10) : undefined
         const t0 = Date.now()
-        const readResult = await AgentBridge.readFileInWorkspace(workspaceRoot, relativePath)
+        xmlReadAttempts += 1
+        const read = await readWorkspaceFileForAgent(relativePath, startLine, endLine)
+        if (read.duplicate) xmlDuplicateReads += 1
         const latency = Date.now() - t0
-        const perFileBudget = Math.max(400, Math.min(contextBudget.maxToolResultChars, remainingToolChars))
-        let content = readResult.success
-          ? String(readResult.content || "")
-          : `ERROR: ${readResult.error}`
-        // Apply line-numbered window if requested.
-        if (readResult.success && (startLine !== undefined || endLine !== undefined)) {
-          const lines = content.split(/\r?\n/)
-          const s = Math.max(1, (startLine || 1))
-          const e = Math.min(lines.length, endLine !== undefined ? endLine : lines.length)
-          content = lines.slice(s - 1, e).map((l, i) => `${s + i}: ${l}`).join("\n")
-        }
+        const content = read.content
         remainingToolChars = Math.max(0, remainingToolChars - content.length)
         toolResults.push({ path: relativePath, content })
-        toolActivity.push({ type: "read", path: relativePath })
+        toolActivity.push({ type: "read", path: relativePath, detail: read.duplicate ? "duplicate" : undefined })
         appendTrajectoryStep({
           modelName: selectedModel,
           modelTier: modelCapability.tier,
           tool: "read_file",
           toolInput: { path: relativePath, startLine, endLine },
-          toolOutput: { success: readResult.success, linesRead: content.split(/\r?\n/).length },
+          toolOutput: { success: read.success, linesRead: content.split(/\r?\n/).length, duplicate: read.duplicate },
           latencyMs: latency,
           tokenEstimate: { input: 0, output: estimateTrajectoryTokens(content) },
           verificationExitCode: null,
-          ok: readResult.success,
-          error: readResult.success ? undefined : readResult.error,
+          ok: read.success,
+          error: read.error,
         })
       }
+      // Circuit breaker (XML path): a turn that ONLY re-read duplicate ranges
+      // makes no progress. After DUPLICATE_TOOL_STREAK_LIMIT such turns in a
+      // row, stop and force a final summary.
+      const xmlAllDuplicates = xmlReadAttempts > 0
+        && xmlDuplicateReads === xmlReadAttempts
+        && !writes.length && !fencedWrites.length && !patches.length && !commands.length
+      consecutiveDuplicateTurns = xmlAllDuplicates ? consecutiveDuplicateTurns + 1 : 0
+      if (consecutiveDuplicateTurns >= DUPLICATE_TOOL_STREAK_LIMIT) {
+        phaseLog.push(`Stopped after ${consecutiveDuplicateTurns} duplicate tool-call turns.`)
+        conversation = [
+          ...conversation,
+          { role: "assistant", content: finalText },
+          {
+            role: "user",
+            content: `TOOL RESULTS:\n${truncateLocalText(toolResults.map((result) => `<tool_result path="${result.path}">\n${result.content}\n</tool_result>`).join("\n"), contextBudget.maxToolResultsTotalChars)}\n[CIRCUIT BREAKER] You have repeated the same reads ${DUPLICATE_TOOL_STREAK_LIMIT} turns in a row without making progress. Stop calling tools now and reply with a concise final summary of what you have found so far and the concrete next step for the user.`,
+          },
+        ]
+        break
+      }
+      // Guard: a `<write_file>` with empty/whitespace-only body is almost always
+      // the model narrating the tag format, not a real write. Never blank a file
+      // on it — refuse and tell the model why.
+      const writeIsReal = (content: string) => /\S/.test(content)
       for (const match of writes) {
         const relativePath = match[1].trim()
+        if (!writeIsReal(match[2])) {
+          toolResults.push({ path: relativePath, content: `SKIPPED: <write_file path="${relativePath}"> had an empty body; nothing was written. Emit the complete file contents.` })
+          continue
+        }
         const key = `write:${relativePath}`
         const attempt = actionAttempts.get(key) || 0
         if (attempt >= PER_ACTION_RETRY_CAP) {
@@ -1181,6 +1427,7 @@ ${truncateLocalText(tree, LOCAL_WORKSPACE_TREE_TOKEN_BUDGET)}`,
       for (const match of fencedWrites) {
         const relativePath = match[1].trim()
         if (writes.some((write) => write[1].trim() === relativePath)) continue
+        if (!writeIsReal(match[2])) continue
         const key = `write:${relativePath}`
         const attempt = actionAttempts.get(key) || 0
         if (attempt >= PER_ACTION_RETRY_CAP) {
@@ -1209,7 +1456,8 @@ ${truncateLocalText(tree, LOCAL_WORKSPACE_TREE_TOKEN_BUDGET)}`,
         const previous = await AgentBridge.readFileInWorkspace(workspaceRoot, relativePath)
         const before = previous.success ? String(previous.content || "") : ""
         const latency = Date.now() - t0
-        if (!before.includes(patch[1])) {
+        const patched = replaceAcrossLineEndings(before, patch[1], patch[2])
+        if (patched === null) {
           actionAttempts.set(key, attempt + 1)
           const err = noMatchError(relativePath, patch[1], before, attempt + 1)
           toolResults.push({ path: `patch: ${relativePath}`, content: err.message, error: err })
@@ -1217,7 +1465,7 @@ ${truncateLocalText(tree, LOCAL_WORKSPACE_TREE_TOKEN_BUDGET)}`,
           continue
         }
         actionAttempts.set(key, 0)
-        await writeAgentFile(relativePath, before.replace(patch[1], patch[2]))
+        await writeAgentFile(relativePath, patched)
         appendTrajectoryStep({
           modelName: selectedModel,
           modelTier: modelCapability.tier,
@@ -1331,7 +1579,7 @@ ${truncateLocalText(tree, LOCAL_WORKSPACE_TREE_TOKEN_BUDGET)}`,
       ].join("\n")
 
       try {
-        const recoveryReply = await requestModel([...packConversationByTier(conversation, modelCapability), { role: "user", content: recoveryPrompt }])
+        const recoveryReply = await requestModel(sanitizeToolMessageOrder([...packConversationByTier(conversation, modelCapability), { role: "user", content: recoveryPrompt }]))
         // Native tool calls in the recovery reply run through the same loop.
         if (Array.isArray(recoveryReply.toolCalls) && recoveryReply.toolCalls.length > 0) {
           const recoveryNative = await executeNativeToolCalls(recoveryReply.toolCalls)
@@ -1373,29 +1621,22 @@ ${truncateLocalText(tree, LOCAL_WORKSPACE_TREE_TOKEN_BUDGET)}`,
             const startLine = match[2] ? parseInt(match[2], 10) : undefined
             const endLine = match[3] ? parseInt(match[3], 10) : undefined
             const t0 = Date.now()
-            const readResult = await AgentBridge.readFileInWorkspace(workspaceRoot, relativePath)
+            const read = await readWorkspaceFileForAgent(relativePath, startLine, endLine)
             const latency = Date.now() - t0
-            let content = readResult.success
-              ? String(readResult.content || "")
-              : `ERROR: ${readResult.error}`
-            if (readResult.success && (startLine !== undefined || endLine !== undefined)) {
-              const lines = content.split(/\r?\n/)
-              const s = Math.max(1, (startLine || 1))
-              const e = Math.min(lines.length, endLine !== undefined ? endLine : lines.length)
-              content = lines.slice(s - 1, e).map((l, i) => `${s + i}: ${l}`).join("\n")
-            }
+            const content = read.content
             recoveredResults.push({ path: relativePath, content })
+            toolActivity.push({ type: "read", path: relativePath, detail: read.duplicate ? "duplicate" : undefined })
             appendTrajectoryStep({
               modelName: selectedModel,
               modelTier: modelCapability.tier,
               tool: "read_file",
               toolInput: { path: relativePath, startLine, endLine },
-              toolOutput: { success: readResult.success, linesRead: content.split(/\r?\n/).length },
+              toolOutput: { success: read.success, linesRead: content.split(/\r?\n/).length, duplicate: read.duplicate },
               latencyMs: latency,
               tokenEstimate: { input: 0, output: estimateTrajectoryTokens(content) },
               verificationExitCode: null,
-              ok: readResult.success,
-              error: readResult.success ? undefined : readResult.error,
+              ok: read.success,
+              error: read.error,
             })
           }
           for (const match of recoveryWrites) {
@@ -1576,7 +1817,7 @@ ${truncateLocalText(tree, LOCAL_WORKSPACE_TREE_TOKEN_BUDGET)}`,
     }
     return runAgentWithTools(workspaceRoot, initialMessages, async (conversation) => {
       const withDepth = applyThinkingDepthToMessages(conversation as any[], thinkingDepth)
-      const result = await AgentBridge.askLocalAI(withDepth as any, { structured: false, repeat_penalty: 1.15, max_tokens: thinkingDepthMaxTokens(thinkingDepth), thinkingDepth } as any)
+      const result = await AgentBridge.askLocalAI(sanitizeToolMessageOrder(withDepth) as any, { structured: false, repeat_penalty: 1.15, max_tokens: thinkingDepthMaxTokens(thinkingDepth), thinkingDepth } as any)
       if (!result.success) throw new Error(result.error || "Local Ollama request failed")
       return toAgentModelReply(String(result.text || result.content || ""))
     }, LOCAL_OLLAMA_NUM_CTX)
@@ -1589,7 +1830,7 @@ ${truncateLocalText(tree, LOCAL_WORKSPACE_TREE_TOKEN_BUDGET)}`,
       // credentials and streams tokens locally. In the browser we fall back to
       // the Next.js route handler, which reads the same env vars server-side.
       if (AgentBridge.isElectron()) {
-        const result = await AgentBridge.askCloudAI(withDepth as any, { model: ALLOWED_CLOUD_MODEL, max_tokens: thinkingDepthMaxTokens(thinkingDepth), thinkingDepth } as any)
+        const result = await AgentBridge.askCloudAI(sanitizeToolMessageOrder(withDepth) as any, { model: ALLOWED_CLOUD_MODEL, max_tokens: thinkingDepthMaxTokens(thinkingDepth), thinkingDepth } as any)
         if (!result.success) throw new Error(result.error || `${ALLOWED_CLOUD_MODEL_LABEL} request failed`)
         return toAgentModelReply(String(result.text || result.content || ""), result.toolCalls)
       }
@@ -1601,7 +1842,7 @@ ${truncateLocalText(tree, LOCAL_WORKSPACE_TREE_TOKEN_BUDGET)}`,
           "X-API-Key": apiKey,
         },
         body: JSON.stringify({
-          messages: withDepth,
+          messages: sanitizeToolMessageOrder(withDepth),
           model: ALLOWED_CLOUD_MODEL,
           stream: false,
           thinkingDepth,
@@ -1631,7 +1872,7 @@ ${truncateLocalText(tree, LOCAL_WORKSPACE_TREE_TOKEN_BUDGET)}`,
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            messages: applyThinkingDepthToMessages(conversation as any[], thinkingDepth),
+            messages: sanitizeToolMessageOrder(applyThinkingDepthToMessages(conversation as any[], thinkingDepth)),
             model: "llama3-32b",
             stream: false,
             thinkingDepth,
@@ -1763,69 +2004,66 @@ ${truncateLocalText(tree, LOCAL_WORKSPACE_TREE_TOKEN_BUDGET)}`,
     }
   }
 
-  // --- Dynamic System-Synced Theme Engine ---
-  const syncAppTheme = useCallback((forcedTheme?: string) => {
-    const storedTheme = forcedTheme || localStorage.getItem("ideaai_theme") || "System"
-    let isDark = false
+  // --- Deterministic Theme System ---
+  // The interface MUST NOT maintain its own theme state. The shared controller
+  // in `@/lib/theme` is the single source of truth (canonical `turaen-theme`
+  // key): it owns persistence, applies both `<html class="dark|light">` and
+  // `data-ideaai-theme`, and the `layout.tsx` bootstrap paints the same value
+  // before first paint. The interface only *reads* and *mirrors* the resolved
+  // theme here so re-mounts, Settings opens, or `prefers-color-scheme` changes
+  // can never flip an explicitly chosen Light/Dark preference.
+  useEffect(() => {
+    const syncFromController = () => {
+      const preference = readStoredTheme()
+      const isDark = preference === "dark"
+        || (preference === "system" && typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches)
 
-    if (storedTheme === "Dark") {
-      isDark = true
-    } else if (storedTheme === "Light") {
-      isDark = false
-    } else {
-      isDark = window.matchMedia("(prefers-color-scheme: dark)").matches
+      // Mirror the resolved theme onto <html>/<body> + data attribute so this
+      // tree stays consistent even if it renders before the controller runs.
+      const root = document.documentElement
+      root.classList.toggle("dark", isDark)
+      root.classList.toggle("light", !isDark)
+      root.setAttribute("data-ideaai-theme", isDark ? "dark" : "light")
+      root.style.colorScheme = isDark ? "dark" : "light"
+      document.body.classList.toggle("dark", isDark)
+      document.body.classList.toggle("light", !isDark)
+
+      const bridge = (window as Window & { electronAPI?: { invoke: (name: string, ...args: any[]) => Promise<unknown> } }).electronAPI
+      if (bridge) {
+        void bridge.invoke("theme:set", isDark ? "dark" : "light").catch(() => undefined)
+      }
     }
 
-    if (isDark) {
-      document.documentElement.classList.add("dark")
-      document.documentElement.classList.remove("light")
-      document.body.classList.add("dark")
-      document.body.classList.remove("light")
-    } else {
-      document.documentElement.classList.remove("dark")
-      document.documentElement.classList.add("light")
-      document.body.classList.remove("dark")
-      document.body.classList.add("light")
-    }
-    document.documentElement.dataset.ideaaiTheme = isDark ? "dark" : "light"
-    document.documentElement.style.colorScheme = isDark ? "dark" : "light"
-
-    // Sync electron nativeTheme if in desktop
-    const bridge = (window as Window & { electronAPI?: { invoke: (name: string, ...args: any[]) => Promise<unknown> } }).electronAPI
-    if (bridge) {
-      void bridge.invoke("theme:set", isDark ? "dark" : "light").catch(() => undefined)
+    // Apply the persisted preference immediately, then re-apply when the user
+    // switches theme anywhere in the app (the canonical key changes).
+    syncFromController()
+    window.addEventListener("storage", syncFromController)
+    const unsubscribeSystem = subscribeToSystemTheme(() => {
+      // Only react to OS changes while the preference is "system"; an explicit
+      // Light/Dark choice is never overridden.
+      if (readStoredTheme() === "system") syncFromController()
+    })
+    return () => {
+      window.removeEventListener("storage", syncFromController)
+      unsubscribeSystem()
     }
   }, [])
 
-  useEffect(() => {
-    syncAppTheme()
-
-    const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)")
-    const handleChange = () => {
-      const current = localStorage.getItem("ideaai_theme") || "System"
-      if (current === "System") {
-        syncAppTheme()
-      }
-    }
-    mediaQuery.addEventListener("change", handleChange)
-    return () => mediaQuery.removeEventListener("change", handleChange)
-  }, [syncAppTheme])
-
   // --- App Hydration & Persistent Project Loading ---
   useEffect(() => {
-    const storedActiveChatId = localStorage.getItem("ideaai_active_chat") || `chat-${Date.now()}`
-    const storedFont = localStorage.getItem("ideaai_typography")
+    const storedActiveChatId = readStorage("turaen_active_chat") || `chat-${Date.now()}`
+    const storedFont = readStorage("turaen_typography")
     const stacks: Record<string, string> = { Inter: "'Turaen Sans'" }
     document.documentElement.style.setProperty(
       "--font-sans",
       stacks[storedFont || ""] || "'Turaen Sans'"
     )
 
-    const storedProjects = readStoredJson<Project[]>("ideaai_projects", [])
+    const storedProjects = readStoredJson<Project[]>("turaen_projects", [])
     setProjects(storedProjects)
 
     // Restore last active project
-    const lastActive = localStorage.getItem(LAST_PROJECT_KEY)
+    const lastActive = readStorage(LAST_PROJECT_KEY)
     if (lastActive && storedProjects.some((p) => p.name === lastActive)) {
       setSelectedProject(lastActive)
     } else if (storedProjects.length > 0) {
@@ -1836,27 +2074,42 @@ ${truncateLocalText(tree, LOCAL_WORKSPACE_TREE_TOKEN_BUDGET)}`,
     setChatSessions(savedSessions)
     setMessages(normalizeMessages(readStoredJson<ChatMessage[]>(CURRENT_CHAT_KEY, [])))
     setActiveChatId(storedActiveChatId)
-    setTerminalShell(localStorage.getItem("ideaai_shell") || "PowerShell")
-    setTerminalFontSize(Number(localStorage.getItem("ideaai_terminalFontSize")) || 13)
+    setTerminalShell(readStorage("turaen_shell") || "PowerShell")
+    setTerminalFontSize(Number(readStorage("turaen_terminalFontSize")) || 13)
     setHasHydrated(true)
   }, [])
 
   useEffect(() => {
-    if (hasHydrated) localStorage.setItem("ideaai_projects", JSON.stringify(projects))
+    if (hasHydrated) writeStorage("turaen_projects", JSON.stringify(projects))
   }, [projects, hasHydrated])
 
   useEffect(() => {
     if (hasHydrated && selectedProject) {
-      localStorage.setItem(LAST_PROJECT_KEY, selectedProject)
+      writeStorage(LAST_PROJECT_KEY, selectedProject)
     }
   }, [selectedProject, hasHydrated])
 
+  // Persistence is debounced: the streaming flush calls `setMessages` roughly
+  // every animation frame, so writing + sanitizing the whole conversation on
+  // every token would jank the UI and hammer storage. We coalesce writes and
+  // also persist immediately once a turn finishes (status returns to ready).
   useEffect(() => {
-    if (hasHydrated && activeChatId) {
-      localStorage.setItem(CURRENT_CHAT_KEY, JSON.stringify(messages))
-      localStorage.setItem("ideaai_active_chat", activeChatId)
+    if (!hasHydrated || !activeChatId) return
+    const isStreaming = status === "submitted" || status === "streaming"
+    if (!isStreaming) {
+      // Settled state (a completed turn, a user edit, an error): write now.
+      persistJsonSafe(CURRENT_CHAT_KEY, messages)
+      writeStorage("turaen_active_chat", activeChatId)
+      return
     }
+    const timer = window.setTimeout(() => {
+      persistJsonSafe(CURRENT_CHAT_KEY, messages)
+      writeStorage("turaen_active_chat", activeChatId)
+    }, 800)
+    return () => window.clearTimeout(timer)
+  }, [messages, activeChatId, hasHydrated, status])
 
+  useEffect(() => {
     const lastMessage = messages[messages.length - 1]
     const isNewUserTurn = lastMessage && lastMessage.role === "user" && lastMessage.id !== lastScrolledMessageIdRef.current
     const streamingJustEnded = prevStatusRef.current !== "ready" && status === "ready"
@@ -1868,7 +2121,7 @@ ${truncateLocalText(tree, LOCAL_WORKSPACE_TREE_TOKEN_BUDGET)}`,
     }
 
     prevStatusRef.current = status
-  }, [messages, activeChatId, hasHydrated, status])
+  }, [messages, status])
 
   useEffect(() => {
     if (status !== "submitted") return
@@ -1892,7 +2145,14 @@ ${truncateLocalText(tree, LOCAL_WORKSPACE_TREE_TOKEN_BUDGET)}`,
       }
       const withoutCurrent = previous.filter((session) => session.id !== activeChatId)
       const next = [nextSession, ...withoutCurrent].slice(0, 50)
-      localStorage.setItem(CHAT_HISTORY_KEY, JSON.stringify(next))
+      // Each session carries its full message list. Sanitize every session's
+      // messages (cap per-message and per-session) so a single large tool dump
+      // can never throw `QuotaExceededError` and break history persistence.
+      // `setItemSafe` adds a final quota guard that never throws.
+      setItemSafe(
+        CHAT_HISTORY_KEY,
+        JSON.stringify(sanitizeChatSessionsForStorage(next)),
+      )
       return next
     })
   }, [messages, activeChatId, selectedProject, hasHydrated])
@@ -1904,7 +2164,10 @@ ${truncateLocalText(tree, LOCAL_WORKSPACE_TREE_TOKEN_BUDGET)}`,
         const anonymous = Boolean((currentUser as { isAnonymous?: boolean }).isAnonymous)
         setUserEmail(currentUser.email)
         setUserName(currentUser.displayName || currentUser.email?.split("@")[0] || (anonymous ? "Guest" : "User"))
-        setIsAuthenticated(!anonymous && Boolean(currentUser.email))
+        const real = !anonymous && Boolean(currentUser.email)
+        setIsAuthenticated(real)
+        // A real sign-in lifts the 1-prompt guest limit.
+        if (real) setGuestPromptCount(0)
       } else {
         setUserEmail(null)
         setUserName(null)
@@ -1915,14 +2178,48 @@ ${truncateLocalText(tree, LOCAL_WORKSPACE_TREE_TOKEN_BUDGET)}`,
     return () => unsubscribe()
   }, [])
 
+  // Desktop auth hand-off completion. When the web auth page hands control back
+  // through the `turaen://auth-callback` deep link (forwarded by the Electron
+  // main process), we establish the server session in this window, mark the
+  // workspace authenticated, close the Get Started gate and reset the guest
+  // prompt counter so the user lands straight in their signed-in workspace.
+  useEffect(() => {
+    const bridge = (window as Window & { electronAPI?: { on?: (channel: string, cb: (payload: unknown) => void) => () => void } }).electronAPI
+    if (!bridge?.on) return
+    let isMounted = true
+    const unsubscribe = bridge.on("auth:deep-link", (rawUrl) => {
+      if (typeof rawUrl !== "string" || !rawUrl.toLowerCase().startsWith("turaen://")) return
+      const queryIndex = rawUrl.indexOf("?")
+      const params = new URLSearchParams(queryIndex >= 0 ? rawUrl.slice(queryIndex + 1) : "")
+      const idToken = params.get("id_token") || ""
+      const email = params.get("email")
+      const displayName = params.get("display_name")
+      // Establish the server session cookie in the Electron context so any
+      // subsequent server-authorized requests are honored.
+      const persistSession = idToken
+        ? fetch("/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, credentials: "same-origin", body: JSON.stringify({ idToken }) }).catch(() => undefined)
+        : Promise.resolve(undefined)
+      void persistSession.then(() => {
+        if (!isMounted) return
+        setUserEmail(email ?? null)
+        setUserName(displayName || email?.split("@")[0] || "User")
+        setIsAuthenticated(true)
+        setAuthGateReason(null)
+        setGuestPromptCount(0)
+        void getPlanState().then((state) => { if (isMounted) setPlan(state) })
+      })
+    })
+    return () => { isMounted = false; try { unsubscribe?.() } catch { /* noop */ } }
+  }, [])
+
   /** Restores the last thinking-depth choice, defaulting to "None". */
   useEffect(() => {
-    setThinkingDepth(normalizeThinkingDepth(localStorage.getItem("ideaai_thinking_depth")))
+    setThinkingDepth(normalizeThinkingDepth(readStorage("turaen_thinking_depth")))
   }, [])
 
   const selectThinkingDepth = useCallback((depth: ThinkingDepth) => {
     setThinkingDepth(depth)
-    try { localStorage.setItem("ideaai_thinking_depth", depth) } catch { /* storage unavailable */ }
+    writeStorage("turaen_thinking_depth", depth)
   }, [])
 
   useEffect(() => {
@@ -2181,13 +2478,31 @@ ${truncateLocalText(tree, LOCAL_WORKSPACE_TREE_TOKEN_BUDGET)}`,
     }
 
     // --- Compact Tool Activity Log (deterministic UI, zero extra LLM tokens) ---
+    // Repeated identical inspection/command items are collapsed into a single
+    // line with a `(×N)` count so a loop of the same read never floods the log.
     let toolLog = ""
     if (result.toolActivity && result.toolActivity.length > 0) {
-      const lines = result.toolActivity.map((entry) => {
-        const label = entry.type === "read" ? "Inspected" : entry.type === "write" ? "Edited" : entry.type === "patch" ? "Patched" : entry.type === "command" ? "Ran" : "Verified"
+      const labelFor = (type: ToolActivityEntry["type"]) =>
+        type === "read" ? "Inspected" : type === "write" ? "Edited" : type === "patch" ? "Patched" : type === "command" ? "Ran" : "Verified"
+      // Preserve first-seen order while counting identical (type, target, detail) items.
+      const order: string[] = []
+      const counts = new Map<string, { entry: ToolActivityEntry; count: number }>()
+      for (const entry of result.toolActivity) {
         const target = entry.path || entry.command || ""
-        const extra = entry.detail ? ` (${entry.detail})` : ""
-        return `- ${label} \`${target}\`${extra}`
+        const key = `${entry.type}\u0000${target}\u0000${entry.detail ?? ""}`
+        const existing = counts.get(key)
+        if (existing) existing.count += 1
+        else { counts.set(key, { entry, count: 1 }); order.push(key) }
+      }
+      const lines = order.map((key) => {
+        const { entry, count } = counts.get(key)!
+        const label = labelFor(entry.type)
+        const target = entry.path || entry.command || ""
+        // A `duplicate` detail no longer adds noise (the read was skipped); show
+        // the count instead so the log stays truthful about intent.
+        const extra = entry.detail && entry.detail !== "duplicate" ? ` (${entry.detail})` : ""
+        const repeat = count > 1 ? ` (×${count})` : ""
+        return `- ${label} \`${target}\`${extra}${repeat}`
       })
       toolLog = `### Tool Activity\n${lines.join("\n")}\n`
     }
@@ -2240,14 +2555,22 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
 
     try {
       const providerKey = selectedModel.startsWith("OpenAI")
-        ? "ideaai_openai_api_key"
+        ? "turaen_openai_api_key"
         : selectedModel.startsWith("Anthropic")
-        ? "ideaai_anthropic_api_key"
-        : "ideaai_google_api_key"
-      const storedApiKey =
-        typeof window !== "undefined"
-          ? (provider === "BYOK" ? localStorage.getItem(providerKey) : localStorage.getItem("ideaai_api_key")) || ""
-          : ""
+        ? "turaen_anthropic_api_key"
+        : "turaen_google_api_key"
+      const storedApiKey = (provider === "BYOK" ? readStorage(providerKey) : readStorage("turaen_api_key")) || ""
+
+      // Local Ollama runs only inside the desktop shell, where the Electron main
+      // process owns the localhost connection. In the browser build (or when the
+      // desktop bridge is missing) there is nothing serving localhost, so surface
+      // an actionable error instead of falling through to the cloud route and
+      // returning a confusing "enter your API key" message.
+      if (provider === "Local (Ollama)" && !AgentBridge.isElectron()) {
+        throw new Error(
+          "Local AI models require the Turaen desktop app. Open Turaen on your computer and make sure Ollama is running, or switch to a Cloud model.",
+        )
+      }
 
       if (provider === "Local (Ollama)" && AgentBridge.isElectron()) {
         const currentProject = projects.find((p) => p.name === selectedProject)
@@ -2276,7 +2599,8 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
 
       const isAzureModel =
         provider === "Account" ||
-        isAzureFoundryModel(selectedModel)
+        isAzureFoundryModel(selectedModel) ||
+        isAstraModel(selectedModel)
 
       // ---- Cloud GPU (Modal, scale-to-zero) via /api/gpu/chat ----
       // Placed before the Azure branch: the GPU model is its own provider and
@@ -2336,6 +2660,9 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
           messages: applyThinkingDepthToMessages(newMessages as any[], thinkingDepth),
           model: selectedModel,
           thinkingDepth,
+          // Reasoning effort maps Low/Medium/High onto GPT-6.2 Astra's
+          // `reasoning.effort` field; other models ignore this field.
+          reasoningEffort: astraReasoningEffort(thinkingDepth),
           max_tokens: thinkingDepthMaxTokens(thinkingDepth),
         }),
         signal: abortControllerRef.current.signal,
@@ -2384,10 +2711,14 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
 
   const handleCustomSubmit = (e?: React.FormEvent, contentOverride?: string) => {
     if (e) e.preventDefault()
+    // Re-entrancy guard: a turn is already in flight. Pressing Enter or double
+    // tapping send must never launch a second concurrent run (which previously
+    // raced `activeRunIdRef` and left the composer stuck on "Thinking…").
+    if (status === "submitted" || status === "streaming") return
     const content = contentOverride ?? localInput
     if (!content.trim() && pastedImages.length === 0 && attachedFiles.length === 0 && workspaceMentions.length === 0) return
-    // Guest gate: never run an AI task silently as an unauthenticated user.
-    if (requireAuth("run an AI task")) return
+    // Guest gate: guests may send 1 prompt; the 2nd opens the Get Started gate.
+    if (guardGuestPrompt()) return
     if (!canAttachFiles(workspaceMentions.length + attachedFiles.length, plan)) { requestUpgrade("Free plans can attach up to 2 files per prompt."); return }
     const typedCommand = content.trim().match(/^\/\S+/)?.[0]
     if (typedCommand && requiresProForSlashCommand(typedCommand, plan)) { requestUpgrade(`${typedCommand} is included with Turaen Pro.`); return }
@@ -2406,6 +2737,8 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
     // Clear any pre-flight state and dispatch.
     setPreFlightRisk(null)
     setPreFlightPrompt(null)
+    // A real prompt always leaves the fresh welcome view and shows the thread.
+    setFreshWelcome(false)
 
     setPlanSteps(makePlan(content.trim() || "Review the attached files and images"))
     setInspectorOpen(true)
@@ -2490,8 +2823,11 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
     setActiveChatId(nextChatId)
     setMessages([])
     setLocalInput("")
-    localStorage.setItem(CURRENT_CHAT_KEY, "[]")
-    localStorage.setItem("ideaai_active_chat", nextChatId)
+    // A new session returns to the fresh welcome/landing view.
+    setFreshWelcome(true)
+    setShowRecentSessions(false)
+    writeStorage(CURRENT_CHAT_KEY, "[]")
+    writeStorage("turaen_active_chat", nextChatId)
   }
 
   const openChat = (session: ChatSession) => {
@@ -2499,11 +2835,13 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
     setActiveChatId(session.id)
     setMessages(normalizeMessages(session.messages))
     setLocalInput("")
+    // Opening a session deliberately leaves the fresh welcome view.
+    setFreshWelcome(false)
     if (session.workspacePath && projects.some((p) => p.name === session.workspacePath)) {
       setSelectedProject(session.workspacePath)
     }
-    localStorage.setItem(CURRENT_CHAT_KEY, JSON.stringify(session.messages))
-    localStorage.setItem("ideaai_active_chat", session.id)
+    persistJsonSafe(CURRENT_CHAT_KEY, session.messages)
+    writeStorage("turaen_active_chat", session.id)
   }
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -2535,6 +2873,9 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
     }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault()
+      // Enter during an in-flight turn must not re-submit; the composer's send
+      // control is the Stop button in that state.
+      if (status === "submitted" || status === "streaming") return
       handleCustomSubmit()
     }
   }
@@ -2760,7 +3101,14 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
       value: `Account::${ALLOWED_CLOUD_MODEL_LABEL}`,
       label: ALLOWED_CLOUD_MODEL_LABEL,
       provider: "Cloud",
-      detail: `${AZURE_FOUNDRY_PARAMETER_COUNT} · 1M context · Azure AI Foundry`,
+      detail: `${AZURE_FOUNDRY_PARAMETER_COUNT} · 1M context · Flash tier`,
+      badge: "Free",
+    },
+    {
+      value: `Account::${AZURE_RESPONSES_MODEL_LABEL}`,
+      label: AZURE_RESPONSES_MODEL_LABEL,
+      provider: "Cloud",
+      detail: "200K context · flagship reasoning · Pro only",
       badge: "PRO",
     },
     {
@@ -2790,6 +3138,25 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
       (gpuUsage.remainingQuota !== null
         ? Math.min(100, Math.max(0, Math.round(((3600 - gpuUsage.remainingQuota) / 3600) * 100)))
         : 0)
+
+  /* --- Free plan quota meters (Task 3) -------------------------------------
+     Quota units consumed scale by model size and thinking depth. The numbers
+     below drive the Free-plan sidebar meters and the "next request" preview. */
+  const activeRequestCost = requestQuotaCost(selectedModel, provider, thinkingDepth)
+  const monthlyQuotaLimit = FREE_MONTHLY_QUOTA_UNITS
+  /** Total quota consumed this month (approximated from the guest + turn log). */
+  const consumedQuotaUnits = useMemo(() => {
+    let total = 0
+    for (const message of messages) {
+      if (message.role !== "user") continue
+      total += requestQuotaCost(message.model || selectedModel, provider, thinkingDepth)
+    }
+    return Math.round(total * 10) / 10
+  }, [messages, selectedModel, provider, thinkingDepth])
+  const remainingQuotaUnits = Math.max(0, Math.round((monthlyQuotaLimit - consumedQuotaUnits) * 10) / 10)
+  const freeQuotaPercentValue = plan.localEntitlement
+    ? 100
+    : Math.min(100, Math.max(0, Math.round((consumedQuotaUnits / monthlyQuotaLimit) * 100)))
 
   const selectProviderModel = (value: string) => {
     const separator = value.indexOf("::")
@@ -2842,9 +3209,32 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
     (s) => !s.workspacePath || !projects.some((p) => p.name === s.workspacePath)
   )
 
+  /** All recent sessions (across projects), newest first, for the welcome view. */
+  const recentSessions = useMemo(
+    () => [...chatSessions].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 6),
+    [chatSessions],
+  )
+
+  /** Quick starter actions shown on the fresh welcome view. */
+  const quickStarters: Array<{ label: string; detail: string; prompt: string }> = [
+    { label: "Inspect the workspace", detail: "Map the repo and read the key files.", prompt: "Inspect this workspace, map the repo structure, and summarize the key files." },
+    { label: "Fix a bug", detail: "Trace, patch, and verify a failure.", prompt: "Find and fix a bug in this workspace, then verify the change with npx tsc --noEmit." },
+    { label: "Write tests", detail: "Add focused unit tests.", prompt: "Write focused unit tests for the most important module in this workspace and run them." },
+    { label: "Refactor a module", detail: "Clean, safe, type-guarded edits.", prompt: "Refactor the largest module in this workspace for clarity without changing behavior, then verify with npx tsc --noEmit." },
+  ]
+
+  const runQuickStarter = (prompt: string) => {
+    setLocalInput(prompt)
+    if (textareaRef.current) {
+      textareaRef.current.value = prompt
+      resizeTextarea(textareaRef.current)
+    }
+    textareaRef.current?.focus()
+  }
+
   const renderComposer = () => (
     <>
-      {error && /Ollama|local AI/i.test(error.message) && <div role="alert" className="mx-auto mb-3 flex w-full max-w-3xl items-center gap-3 rounded-2xl border border-[#e5e7eb] bg-[#f8f9fa] px-4 py-3 text-xs text-[#4b5563]"><span className="min-w-0 flex-1">{error.message}</span>{/ECONNREFUSED|timed out|Could not connect|did not become ready/i.test(error.message) && <button type="button" onClick={() => void startOllama()} disabled={startingOllama} className="turaen-action-pill shrink-0 rounded-full px-3 py-1.5 font-medium disabled:opacity-50">{startingOllama ? "Starting…" : "Start Ollama"}</button>}{/not found|not installed|executable/i.test(error.message) && <><button type="button" onClick={() => void browseOllama()} className="shrink-0 rounded-full border border-[#e5e7eb] px-3 py-1.5 font-medium">Browse…</button><button type="button" onClick={() => void installOllama()} disabled={installingOllama} className="turaen-action-pill shrink-0 rounded-full px-3 py-1.5 font-medium disabled:opacity-50">{installingOllama ? "Installing…" : "Install Ollama"}</button></>}{/model.*(not found|missing)|pull/i.test(error.message) ? <button type="button" onClick={() => void pullOllamaModel()} className="turaen-action-pill shrink-0 rounded-full px-3 py-1.5 font-medium">Pull Model</button> : !/ECONNREFUSED|timed out|Could not connect|did not become ready|not found|not installed|executable/i.test(error.message) && <button type="button" onClick={retryOllama} className="shrink-0 rounded-full border border-[#e5e7eb] px-3 py-1.5 font-medium">Retry</button>}</div>}
+      {error && /Ollama|local AI/i.test(error.message) && <div role="alert" className="mx-auto mb-3 flex w-full max-w-3xl items-center gap-3 rounded-2xl border border-[var(--turaen-hairline-subtle)] bg-[var(--turaen-surface-muted)] px-4 py-3 text-xs text-[var(--turaen-ink-muted)]"><span className="min-w-0 flex-1">{error.message}</span>{/ECONNREFUSED|timed out|Could not connect|did not become ready/i.test(error.message) && <button type="button" onClick={() => void startOllama()} disabled={startingOllama} className="turaen-action-pill shrink-0 rounded-full px-3 py-1.5 font-medium disabled:opacity-50">{startingOllama ? "Starting…" : "Start Ollama"}</button>}{/not found|not installed|executable/i.test(error.message) && <><button type="button" onClick={() => void browseOllama()} className="shrink-0 rounded-full border border-[var(--turaen-hairline-subtle)] px-3 py-1.5 font-medium">Browse…</button><button type="button" onClick={() => void installOllama()} disabled={installingOllama} className="turaen-action-pill shrink-0 rounded-full px-3 py-1.5 font-medium disabled:opacity-50">{installingOllama ? "Installing…" : "Install Ollama"}</button></>}{/model.*(not found|missing)|pull/i.test(error.message) ? <button type="button" onClick={() => void pullOllamaModel()} className="turaen-action-pill shrink-0 rounded-full px-3 py-1.5 font-medium">Pull Model</button> : !/ECONNREFUSED|timed out|Could not connect|did not become ready|not found|not installed|executable/i.test(error.message) && <button type="button" onClick={retryOllama} className="shrink-0 rounded-full border border-[var(--turaen-hairline-subtle)] px-3 py-1.5 font-medium">Retry</button>}</div>}
       {preFlightRisk && preFlightPrompt && (
         <div className="mx-auto mb-3 flex w-full max-w-3xl items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3">
           <div className="min-w-0 flex-1">
@@ -2855,7 +3245,7 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
           </div>
           <div className="flex items-start gap-1 shrink-0">
             <button type="button" onClick={handleRefineAndSend} className="turaen-action-pill inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium">Refine &amp; Send</button>
-            <button type="button" onClick={handleSendAnyway} className="turaen-hover-pill inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium border border-[#e5e7eb] bg-white text-[#4b5563]">Send Anyway</button>
+            <button type="button" onClick={handleSendAnyway} className="turaen-hover-pill inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium border border-[var(--turaen-hairline-subtle)] bg-[var(--turaen-surface)] text-[var(--turaen-ink-muted)]">Send Anyway</button>
             <button type="button" onClick={handleDismissPreFlight} className="ml-1 shrink-0 rounded-full p-1 text-[#92400e] hover:bg-amber-100">×</button>
           </div>
         </div>
@@ -2873,25 +3263,25 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
       )}
 
       {/* Two-tier composer: context bar (rs) above the translucent input card. */}
-      <div className="turaen-context-bar mx-auto flex w-full max-w-3xl min-w-0 items-center gap-1.5 px-3 py-1.5 text-[11px] text-[#6b7280]">
+      <div className="turaen-context-bar mx-auto flex w-full max-w-3xl min-w-0 items-center gap-1.5 px-3 py-1.5 text-[11px] text-[var(--turaen-ink-muted)]">
         <button
           type="button"
           onClick={handleFolderSelect}
           title={workspaceRoot || "Choose project folder"}
-          className="inline-flex max-w-[38%] min-w-0 h-[26px] items-center gap-1.5 truncate rounded-lg px-2 py-1 text-[#6b7280] transition-colors hover:bg-[#e5e7eb]/60"
+          className="inline-flex max-w-[38%] min-w-0 h-[26px] items-center gap-1.5 truncate rounded-lg px-2 py-1 text-[var(--turaen-ink-muted)] transition-colors hover:bg-[var(--turaen-hover)]"
         >
-          <FolderOpen size={13} className="shrink-0 text-[#6b7280]" strokeWidth={1.5} />
-          <span className="truncate font-medium text-[#111827]">
+          <FolderOpen size={13} className="shrink-0 text-[var(--turaen-ink-muted)]" strokeWidth={1.5} />
+          <span className="truncate font-medium text-[var(--turaen-ink)]">
             {selectedProject || "Choose folder"}
           </span>
         </button>
-        <span className="inline-flex shrink-0 h-[26px] items-center gap-1.5 rounded-lg px-2 py-1 text-[#6b7280] transition-colors hover:bg-[#e5e7eb]/60">
-          <GitBranchIcon size={12} className="text-[#6b7280]" strokeWidth={1.5} />
-          <span className="font-medium text-[#111827]">{gitBranch}</span>
+        <span className="inline-flex shrink-0 h-[26px] items-center gap-1.5 rounded-lg px-2 py-1 text-[var(--turaen-ink-muted)] transition-colors hover:bg-[var(--turaen-hover)]">
+          <GitBranchIcon size={12} className="text-[var(--turaen-ink-muted)]" strokeWidth={1.5} />
+          <span className="font-medium text-[var(--turaen-ink)]">{gitBranch}</span>
         </span>
-        {gitStatus?.repository?.name && <span className="inline-flex min-w-0 max-w-[28%] items-center gap-1.5 truncate rounded-lg px-2 py-1 text-[#6b7280]" title={gitStatus.repository.fullName}>
-          <span className="truncate font-medium text-[#111827]">{gitStatus.repository.name}</span>
-          {(gitStatus.ahead || gitStatus.behind) ? <span className="shrink-0 text-[10px] text-[#9ca3af]">↑{gitStatus.ahead || 0} ↓{gitStatus.behind || 0}</span> : <span className="shrink-0 text-[10px] text-emerald-600">synced</span>}
+        {gitStatus?.repository?.name && <span className="inline-flex min-w-0 max-w-[28%] items-center gap-1.5 truncate rounded-lg px-2 py-1 text-[var(--turaen-ink-muted)]" title={gitStatus.repository.fullName}>
+          <span className="truncate font-medium text-[var(--turaen-ink)]">{gitStatus.repository.name}</span>
+          {(gitStatus.ahead || gitStatus.behind) ? <span className="shrink-0 text-[10px] text-[var(--turaen-ink-subtle)]">↑{gitStatus.ahead || 0} ↓{gitStatus.behind || 0}</span> : <span className="shrink-0 text-[10px] text-emerald-600 dark:text-emerald-400">synced</span>}
         </span>}
 
         <button
@@ -2900,8 +3290,8 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
           aria-expanded={terminalVisible}
           className={`ml-auto inline-flex shrink-0 h-[26px] items-center gap-1.5 rounded-lg px-3 py-1 border transition-colors ${
             terminalVisible
-              ? "bg-[#111827] text-[#ffffff] border-[#111827] font-medium"
-              : "bg-white text-[#6b7280] border-[#e5e7eb] hover:bg-[#f1f3f5] hover:text-[#111827]"
+              ? "turaen-action-pill border-transparent font-medium"
+              : "bg-[var(--turaen-surface)] text-[var(--turaen-ink-muted)] border-[var(--turaen-hairline-subtle)] hover:bg-[var(--turaen-hover)] hover:text-[var(--turaen-ink)]"
           }`}
         >
           <TerminalIcon className="h-3.5 w-3.5" />
@@ -2919,7 +3309,7 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
           <div className="flex min-w-0 flex-wrap gap-2 px-4 pt-3">
             {pastedImages.map((image, index) => (
               <div key={`image-${index}`} className="relative" title={image.name || `Attached image ${index + 1}`}>
-                <img src={image.dataUrl} alt={image.name || "Attached preview"} className="h-12 w-12 rounded-[12px] border border-[#e5e7eb] object-cover" />
+                <img src={image.dataUrl} alt={image.name || "Attached preview"} className="h-12 w-12 rounded-[12px] border border-[var(--turaen-hairline-subtle)] object-cover" />
                 <button
                   type="button"
                   onClick={() => setPastedImages((items) => items.filter((_, itemIndex) => itemIndex !== index))}
@@ -2935,7 +3325,7 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
                 type="button"
                 key={`${name}-${index}`}
                 onClick={() => setAttachedFiles((items) => items.filter((_, itemIndex) => itemIndex !== index))}
-                className="max-w-full truncate rounded-full border border-[#e5e7eb] bg-[#f1f3f5] px-3 py-1 text-xs text-[#4b5563]"
+                className="max-w-full truncate rounded-full border border-[var(--turaen-hairline-subtle)] bg-[var(--turaen-surface-muted)] px-3 py-1 text-xs text-[var(--turaen-ink-muted)]"
               >
                 {name} ×
               </button>
@@ -2945,7 +3335,7 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
                 type="button"
                 key={file.path}
                 onClick={() => setWorkspaceMentions((items) => items.filter((item) => item.path !== file.path))}
-                className="inline-flex max-w-full items-center gap-1 truncate rounded-full border border-[#e5e7eb] bg-[#f1f3f5] px-3 py-1 text-xs text-[#4b5563]"
+                className="inline-flex max-w-full items-center gap-1 truncate rounded-full border border-[var(--turaen-hairline-subtle)] bg-[var(--turaen-surface-muted)] px-3 py-1 text-xs text-[var(--turaen-ink-muted)]"
                 title={file.path}
               >
                 <Code2 size={12} className="shrink-0" strokeWidth={1.5} />
@@ -2963,22 +3353,22 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
           onPaste={handleImagePaste}
           onKeyDown={handleKeyDown}
           placeholder="Ask anything, @ to mention, / for actions"
-          className="block min-h-[88px] max-h-[160px] w-full min-w-0 resize-none overflow-y-auto bg-transparent px-5 py-4 text-sm leading-6 text-[#111827] outline-none transition-[height] duration-150 ease-out placeholder:text-[#9ca3af]"
+          className="block min-h-[88px] max-h-[160px] w-full min-w-0 resize-none overflow-y-auto bg-transparent px-5 py-4 text-sm leading-6 text-[var(--turaen-ink)] outline-none transition-[height] duration-150 ease-out placeholder:text-[var(--turaen-ink-subtle)]"
         />
 
         {mentionMode && (
-          <div className="absolute bottom-[92px] left-3 z-30 max-h-64 w-[min(92%,520px)] overflow-y-auto rounded-2xl border border-[#e5e7eb] bg-white p-1 shadow-2xl">
+          <div className="absolute bottom-[92px] left-3 z-30 max-h-64 w-[min(92%,520px)] overflow-y-auto rounded-2xl border border-[var(--turaen-hairline)] bg-[var(--turaen-surface)] p-1 shadow-2xl">
             {mentionMode === "mention" ? (
               workspaceEntries.filter((entry) => entry.path.toLowerCase().includes(mentionQuery.toLowerCase())).map((entry, index) => (
-                <button key={entry.path} type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => void selectWorkspaceMention(entry)} className={`flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left ${index === mentionIndex ? "bg-[#f1f3f5]" : "hover:bg-[#f8f9fa]"}`}>
-                  <span className="text-xs text-[#9ca3af]">{entry.isDirectory ? "DIR" : "FILE"}</span>
-                  <span className="min-w-0 flex-1 truncate text-sm text-[#111827]">{entry.path}</span>
+                <button key={entry.path} type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => void selectWorkspaceMention(entry)} className={`turaen-hover-pill flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left ${index === mentionIndex ? "bg-[var(--turaen-hover)]" : ""}`}>
+                  <span className="text-xs text-[var(--turaen-ink-subtle)]">{entry.isDirectory ? "DIR" : "FILE"}</span>
+                  <span className="min-w-0 flex-1 truncate text-sm text-[var(--turaen-ink)]">{entry.path}</span>
                 </button>
               ))
             ) : (
               slashCommands.filter((item) => item.command.startsWith(`/${mentionQuery.toLowerCase()}`)).map((item, index) => {
                 const Icon = item.icon
-                return <button key={item.command} type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => selectSlashCommand(item)} className={`flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left ${index === mentionIndex ? "bg-[#f1f3f5]" : "hover:bg-[#f8f9fa]"}`}><Icon size={15} className="text-[#6b7280]" strokeWidth={1.5} /><span className="min-w-0"><span className="block text-sm text-[#111827]">{item.command}</span><span className="block truncate text-xs text-[#9ca3af]">{item.description}</span></span></button>
+                return <button key={item.command} type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => selectSlashCommand(item)} className={`turaen-hover-pill flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left ${index === mentionIndex ? "bg-[var(--turaen-hover)]" : ""}`}><Icon size={15} className="text-[var(--turaen-ink-muted)]" strokeWidth={1.5} /><span className="min-w-0"><span className="block text-sm text-[var(--turaen-ink)]">{item.command}</span><span className="block truncate text-xs text-[var(--turaen-ink-subtle)]">{item.description}</span></span></button>
               })
             )}
           </div>
@@ -2991,7 +3381,7 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
               onClick={() => attachmentInputRef.current?.click()}
               title="Attach images or files"
               aria-label="Attach images or files"
-              className="turaen-hover-pill grid h-8 w-8 shrink-0 place-items-center rounded-lg text-[#6b7280] transition-colors hover:text-[#111827]"
+              className="turaen-hover-pill grid h-8 w-8 shrink-0 place-items-center rounded-lg text-[var(--turaen-ink-muted)] transition-colors hover:text-[var(--turaen-ink)]"
             >
               <PlusIcon className="h-4 w-4" />
             </button>
@@ -3015,34 +3405,35 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
 
           <div className="ml-auto flex min-w-0 max-w-full items-center gap-2">
             <div className="relative">
-              <button type="button" onClick={() => setApprovalMenuOpen((open) => !open)} aria-expanded={approvalMenuOpen} className={`inline-flex h-8 items-center gap-1.5 rounded-full px-2.5 text-[11px] font-medium transition-colors ${approvalMode === APPROVAL_AUTONOMY ? "text-amber-600" : "text-[#6b7280] hover:text-[#111827]"}`}>
+              <button type="button" onClick={() => setApprovalMenuOpen((open) => !open)} aria-expanded={approvalMenuOpen} className={`inline-flex h-8 items-center gap-1.5 rounded-full px-2.5 text-[11px] font-medium transition-colors hover:bg-[var(--turaen-hover)] ${approvalMode === APPROVAL_AUTONOMY ? "text-amber-600 dark:text-amber-400" : "text-[var(--turaen-ink-muted)] hover:text-[var(--turaen-ink)]"}`}>
                 {approvalMode === APPROVAL_MANUAL ? <Hand size={12} strokeWidth={1.5} /> : approvalMode === APPROVAL_AUTONOMY ? <ShieldAlert size={12} strokeWidth={1.5} /> : <ShieldCheck size={12} strokeWidth={1.5} />}
                 <span>{approvalMode}</span>
               </button>
-              {approvalMenuOpen && <div className="absolute bottom-9 right-0 z-40 w-72 overflow-hidden rounded-2xl border border-[#e5e7eb] bg-white p-1.5 shadow-2xl">
+              {approvalMenuOpen && <div className="absolute bottom-9 right-0 z-40 w-72 overflow-hidden rounded-2xl border border-[var(--turaen-hairline)] bg-[var(--turaen-surface)] p-1.5 shadow-2xl">
                 {[
                   { mode: APPROVAL_MANUAL, icon: Hand, label: APPROVAL_MANUAL, detail: "Ask before editing files or running terminal commands" },
                   { mode: APPROVAL_GUARD, icon: ShieldCheck, label: APPROVAL_GUARD, detail: "Auto-approve safe workspace actions; ask only for high-impact operations" },
                   { mode: APPROVAL_AUTONOMY, icon: ShieldAlert, label: APPROVAL_AUTONOMY, detail: "Direct terminal and file execution without confirmation prompts" },
-                ].map((item) => { const Icon = item.icon; return <button key={item.mode} type="button" onClick={() => setExecutionMode(item.mode)} className={`flex w-full items-start gap-3 rounded-xl px-3 py-2.5 text-left transition-colors turaen-hover-pill ${approvalMode === item.mode ? "bg-[#f1f3f5]" : ""}`}><Icon size={16} className={`mt-0.5 shrink-0 ${item.mode === APPROVAL_AUTONOMY ? "text-amber-500" : "text-[#6b7280]"}`} strokeWidth={1.5} /><span><span className={`block text-xs font-medium ${item.mode === APPROVAL_AUTONOMY ? "text-amber-600" : "text-[#111827]"}`}>{item.label}</span><span className="mt-0.5 block text-[10px] leading-4 text-[#9ca3af]">{item.detail}</span></span></button> })}
+                ].map((item) => { const Icon = item.icon; return <button key={item.mode} type="button" onClick={() => setExecutionMode(item.mode)} className={`turaen-hover-pill flex w-full items-start gap-3 rounded-xl px-3 py-2.5 text-left transition-colors ${approvalMode === item.mode ? "bg-[var(--turaen-hover)]" : ""}`}><Icon size={16} className={`mt-0.5 shrink-0 ${item.mode === APPROVAL_AUTONOMY ? "text-amber-500" : "text-[var(--turaen-ink-muted)]"}`} strokeWidth={1.5} /><span><span className={`block text-xs font-medium ${item.mode === APPROVAL_AUTONOMY ? "text-amber-600 dark:text-amber-400" : "text-[var(--turaen-ink)]"}`}>{item.label}</span><span className="mt-0.5 block text-[10px] leading-4 text-[var(--turaen-ink-subtle)]">{item.detail}</span></span></button> })}
               </div>}
             </div>
-            {/* Generous open space separates the autonomy control from the send button. */}
-            <span aria-hidden="true" className="hidden h-4 w-10 sm:block" />
             <button
               type="button"
-              onClick={handleCustomSubmit}
+              // While a turn is active the same control becomes the Stop button,
+              // so a single tap during "Thinking…"/streaming cancels the run
+              // instead of launching a second concurrent prompt.
+              onClick={turnActive ? stop : handleCustomSubmit}
               disabled={
+                !turnActive &&
                 !localInput.trim() &&
                 pastedImages.length === 0 &&
                 attachedFiles.length === 0 &&
-                workspaceMentions.length === 0 &&
-                status !== "submitted"
+                workspaceMentions.length === 0
               }
-              aria-label={status === "submitted" ? "Stop response" : "Send message"}
+              aria-label={turnActive ? "Stop response" : "Send message"}
               className="turaen-action-pill grid h-9 w-9 shrink-0 place-items-center rounded-full transition-transform active:scale-95 disabled:opacity-30"
             >
-              <ArrowUpIcon className="h-4 w-4" />
+              {turnActive ? <StopCircleIcon className="h-4 w-4" /> : <ArrowUpIcon className="h-4 w-4" />}
             </button>
           </div>
         </div>
@@ -3056,12 +3447,29 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
     [messages],
   )
 
+  // A turn is "active" while the model is being asked or is streaming tokens,
+  // or while a plan step is still running. During that window the per-message
+  // action bar (Copy / Good response / Bad response) stays hidden so the user
+  // sees live progress instead of stale copy/feedback affordances.
+  const runningStep = planSteps.find((step) => step.state === "running")
+  const turnActive = status === "submitted" || status === "streaming" || Boolean(runningStep)
+
+  // Live activity label: prefer the running plan step's title, then fall back to
+  // a phase that matches the engine/transport currently producing the turn.
+  const activityLabel = useMemo(() => {
+    if (runningStep?.title) return runningStep.title
+    if (gpuWaking) return "Waking Cloud GPU…"
+    if (status === "streaming") return "Streaming response…"
+    if (status === "submitted") return "Thinking…"
+    return "Working…"
+  }, [runningStep?.title, gpuWaking, status])
+
   return (
     <div
       data-research-lab
-      className="turaen-shell relative h-screen w-full px-2 pb-2 pt-3 sm:px-3 sm:pb-3 sm:pt-4"
+      className="turaen-shell turaen-shell--edge relative h-screen w-full overflow-hidden"
     >
-      <div className="turaen-interface ideaai-workspace-frame flex h-full w-full select-none flex-col overflow-hidden rounded-2xl border border-[var(--turaen-hairline)]">
+      <div className="turaen-interface ideaai-workspace-frame flex h-full w-full select-none flex-col overflow-hidden">
       <input type="file" ref={folderInputRef} onChange={handleFolderFallback} className="hidden" />
       <input
         type="file"
@@ -3086,28 +3494,28 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
         {/* SINGLE MINIMALIST LEFT SIDEBAR                            */}
         {/* ========================================================= */}
         {sidebarOpen && (
-          <aside className="ideaai-sidebar flex w-[268px] shrink-0 flex-col overflow-hidden">
-            <div className="min-h-0 flex-1 space-y-6 overflow-y-auto px-4 pb-4 pt-6">
+          <aside className="ideaai-sidebar flex w-[268px] min-w-0 shrink-0 flex-col overflow-hidden border-r border-[var(--turaen-hairline)]">
+            <div className="min-h-0 min-w-0 flex-1 space-y-6 overflow-y-auto overflow-x-hidden px-4 pb-4 pt-6">
               {/* Header / Brand */}
               <div className="flex items-center justify-between px-2">
                 <button type="button" onClick={startNewChat} className="flex items-center gap-2.5">
                   <IdeaAILogo className="h-5 w-5" />
-                  <span className="text-[13px] font-semibold tracking-tight text-[#111827]">
+                  <span className="turaen-sidebar-title text-[13px] font-semibold tracking-tight">
                     Turaen
                   </span>
                 </button>
-                <button type="button" onClick={() => setSidebarOpen(false)} className="turaen-collapse turaen-hover-pill grid h-7 w-7 place-items-center rounded-lg text-[#9ca3af] transition-colors hover:text-[#111827]" aria-label="Collapse sidebar" title="Collapse sidebar">
+                <button type="button" onClick={() => setSidebarOpen(false)} className="turaen-collapse turaen-hover-pill grid h-7 w-7 place-items-center rounded-lg text-[var(--turaen-ink-subtle)] transition-colors hover:text-[var(--turaen-ink)]" aria-label="Collapse sidebar" title="Collapse sidebar">
                   <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.5"><rect x="2.5" y="3" width="15" height="14" rx="3"/><path d="M7 3v14"/><path d="M13.5 8.5 11 10l2.5 1.5"/></svg>
                 </button>
               </div>
 
               {/* Primary Nav Actions */}
               <div className="space-y-0.5">
-                {/* + New Session Button: crisp bordered white pill. */}
+                {/* + New Session Button: crisp bordered surface pill (theme-aware). */}
                 <button
                   type="button"
                   onClick={startNewChat}
-                  className="turaen-hover-pill flex h-[38px] w-full items-center gap-2 rounded-xl border border-[#e5e7eb] bg-[#ffffff] px-4 text-button-token font-medium text-[#111827] transition-colors"
+                  className="turaen-sidebar-row flex h-[36px] w-full items-center gap-2 rounded-lg border border-[var(--turaen-sidebar-card-border)] bg-[var(--turaen-surface)] px-3 text-button-token font-medium text-[var(--turaen-ink)] transition-colors"
                 >
                   <PlusIcon className="h-4 w-4" />
                   <span>New Session</span>
@@ -3118,22 +3526,22 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
                   type="button"
                   onClick={() => { setSettingsTab("provider-account"); setIsSettingsOpen(true) }}
                   title={plan.localEntitlement ? "Local development entitlement · unlimited usage" : undefined}
-                  className="turaen-nav-item turaen-hover-pill flex h-[34px] w-full items-center gap-2.5 rounded-lg px-3 text-[13px] font-medium text-[#4b5563] transition-colors hover:text-[#111827]"
+                  className="turaen-sidebar-row flex h-[34px] w-full items-center gap-2.5 rounded-lg px-3 text-[13px] font-medium"
                 >
-                  <BriefcaseBusiness className="h-4 w-4 text-[#4b5563]" strokeWidth={1.5} />
+                  <BriefcaseBusiness className="h-4 w-4 shrink-0 text-[var(--turaen-ink-muted)]" strokeWidth={1.5} />
                   <span className="flex-1 text-left">Plans</span>
-                  <span className="rounded-full border border-[#e5e7eb] bg-[#f1f3f5] px-2 py-0.5 text-[10px] font-medium text-[#6b7280]">{isPro(plan) ? "Pro" : "Free"}</span>
+                  <span className="turaen-sidebar-badge rounded-full px-2 py-0.5 text-[10px] font-medium">{isPro(plan) ? "Pro" : "Free"}</span>
                 </button>
 
                 {/* Night Shift */}
                 <button
                   type="button"
                   onClick={() => setNightShiftOpen(true)}
-                  className="turaen-nav-item turaen-hover-pill flex h-[34px] w-full items-center gap-2.5 rounded-lg px-3 text-[13px] font-medium text-[#4b5563] transition-colors hover:text-[#111827]"
+                  className="turaen-sidebar-row flex h-[34px] w-full items-center gap-2.5 rounded-lg px-3 text-[13px] font-medium"
                 >
-                  <Moon className="h-4 w-4 text-[#4b5563]" strokeWidth={1.5} />
+                  <Moon className="h-4 w-4 shrink-0 text-[var(--turaen-ink-muted)]" strokeWidth={1.5} />
                   <span className="flex-1 text-left">Night Shift</span>
-                  <span className="rounded-full border border-[#e5e7eb] bg-[#f1f3f5] px-2 py-0.5 text-[10px] font-medium text-[#6b7280]">
+                  <span className="turaen-sidebar-badge rounded-full px-2 py-0.5 text-[10px] font-medium">
                     Local
                   </span>
                 </button>
@@ -3142,11 +3550,11 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
                 <button
                   type="button"
                   onClick={() => setSkillsModalOpen(true)}
-                  className="turaen-nav-item turaen-hover-pill flex h-[34px] w-full items-center gap-2.5 rounded-lg px-3 text-[13px] font-medium text-[#4b5563] transition-colors hover:text-[#111827]"
+                  className="turaen-sidebar-row flex h-[34px] w-full items-center gap-2.5 rounded-lg px-3 text-[13px] font-medium"
                 >
-                  <Sparkles className="h-4 w-4 text-[#4b5563]" strokeWidth={1.5} />
+                  <Sparkles className="h-4 w-4 shrink-0 text-[var(--turaen-ink-muted)]" strokeWidth={1.5} />
                   <span className="flex-1 text-left">Skills</span>
-                  <span className="rounded-full border border-[#e5e7eb] bg-[#f1f3f5] px-2 py-0.5 text-[10px] font-medium text-[#6b7280]">
+                  <span className="turaen-sidebar-badge rounded-full px-2 py-0.5 text-[10px] font-medium">
                     Zero-Egress
                   </span>
                 </button>
@@ -3155,7 +3563,7 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
               {/* Grouped Projects Tree */}
               <section className="space-y-2">
                 <div className="flex items-center justify-between px-2">
-                  <h2 className="turaen-section-label text-[10px] font-semibold uppercase tracking-[0.14em] text-[#9ca3af]">
+                  <h2 className="turaen-sidebar-section turaen-section-label text-[10px] font-semibold uppercase tracking-[0.14em]">
                     Projects
                   </h2>
                   <div className="flex items-center gap-1">
@@ -3168,7 +3576,7 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
                       disabled={!projects.length}
                       aria-label="Edit project"
                       title="Edit project"
-                      className="turaen-hover-pill grid h-6 w-6 place-items-center rounded-lg text-[#9ca3af] hover:text-[#111827] disabled:opacity-30"
+                      className="turaen-sidebar-row grid h-6 w-6 place-items-center rounded-lg disabled:opacity-30"
                     >
                       ···
                     </button>
@@ -3177,7 +3585,7 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
                       onClick={handleFolderSelect}
                       aria-label="Add project folder"
                       title="Add folder"
-                      className="turaen-hover-pill grid h-6 w-6 place-items-center rounded-lg text-[#9ca3af] hover:text-[#111827]"
+                      className="turaen-sidebar-row grid h-6 w-6 place-items-center rounded-lg"
                     >
                       <PlusIcon className="h-3.5 w-3.5" />
                     </button>
@@ -3186,7 +3594,7 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
 
                 <div className="space-y-1.5">
                   {projects.length === 0 ? (
-                    <p className="px-2 text-xs text-[#9ca3af]">
+                    <p className="turaen-sidebar-section px-2 text-xs">
                       Select a workspace to start.
                     </p>
                   ) : (
@@ -3195,24 +3603,21 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
                       return (
                         <div key={project.id} className="space-y-1">
                           <div
-                            className={`group flex items-center justify-between rounded-lg px-2.5 py-1.5 transition-colors ${
-                              isSelected
-                                ? "bg-[#f1f3f5] text-[#111827]"
-                                : "text-[#4b5563] turaen-hover-pill"
-                            }`}
+                            data-active={isSelected}
+                            className="group turaen-sidebar-row flex items-center justify-between rounded-lg px-2.5 py-1.5"
                           >
                             <button
                               type="button"
                               onClick={() => setSelectedProject(project.name)}
                               className="flex items-center gap-2 truncate text-left text-xs font-medium"
                             >
-                              <FolderOpen size={13} className="shrink-0 text-[#6b7280]" strokeWidth={1.5} />
+                              <FolderOpen size={13} className="shrink-0 text-[var(--turaen-ink-muted)]" strokeWidth={1.5} />
                               <span className="truncate">{project.name}</span>
                             </button>
                             <button
                               type="button"
                               onClick={() => openProjectEditor(project)}
-                              className="text-[10px] text-[#c4c9d1] opacity-0 group-hover:opacity-100 hover:text-[#111827]"
+                              className="text-[10px] text-[var(--turaen-ink-subtle)] opacity-0 group-hover:opacity-100 hover:text-[var(--turaen-ink)]"
                             >
                               ···
                             </button>
@@ -3220,20 +3625,17 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
 
                           {/* Nested sessions under active project */}
                           {isSelected && sessions.length > 0 && (
-                            <div className="ml-4 space-y-0.5 border-l border-[#e5e7eb] pl-2">
+                            <div className="turaen-sidebar-divider ml-4 space-y-0.5 border-l pl-2">
                               {sessions.slice(0, 5).map((session) => (
                                 <button
                                   key={session.id}
                                   type="button"
                                   onClick={() => openChat(session)}
-                                  className={`flex w-full items-center justify-between truncate rounded-md px-2 py-1 text-left text-[11px] transition-colors ${
-                                    activeChatId === session.id
-                                      ? "bg-[#f1f3f5] font-medium text-[#111827]"
-                                      : "text-[#6b7280] hover:bg-[#f1f3f5] hover:text-[#111827]"
-                                  }`}
+                                  data-active={activeChatId === session.id}
+                                  className="turaen-sidebar-row flex w-full items-center justify-between truncate rounded-md px-2 py-1 text-left text-[11px]"
                                 >
-                                  <span className="truncate">{session.title}</span>
-                                  <span className="shrink-0 text-[10px] tabular-nums text-[#9ca3af]">
+                                  <span className={`truncate ${activeChatId === session.id ? "font-medium" : ""}`}>{session.title}</span>
+                                  <span className="shrink-0 text-[10px] tabular-nums text-[var(--turaen-ink-subtle)]">
                                     {formatRelativeTimestamp(session.updatedAt)}
                                   </span>
                                 </button>
@@ -3250,7 +3652,7 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
               {/* Recent Sessions */}
               {unassignedSessions.length > 0 && (
                 <section className="space-y-2">
-                  <h2 className="turaen-section-label px-2 text-[10px] font-semibold uppercase tracking-[0.14em] text-[#9ca3af]">
+                  <h2 className="turaen-sidebar-section turaen-section-label px-2 text-[10px] font-semibold uppercase tracking-[0.14em]">
                     Recent
                   </h2>
                   <div className="space-y-0.5">
@@ -3259,14 +3661,11 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
                         key={session.id}
                         type="button"
                         onClick={() => openChat(session)}
-                        className={`flex w-full items-center justify-between truncate rounded-md px-2.5 py-1.5 text-left text-xs transition-colors ${
-                          activeChatId === session.id
-                            ? "bg-[#f1f3f5] font-medium text-[#111827]"
-                            : "text-[#6b7280] hover:bg-[#f1f3f5] hover:text-[#111827]"
-                        }`}
+                        data-active={activeChatId === session.id}
+                        className="turaen-sidebar-row flex w-full items-center justify-between truncate rounded-md px-2.5 py-1.5 text-left text-xs"
                       >
-                        <span className="truncate">{session.title}</span>
-                        <span className="shrink-0 text-[10px] tabular-nums text-[#9ca3af]">
+                        <span className={`truncate ${activeChatId === session.id ? "font-medium" : ""}`}>{session.title}</span>
+                        <span className="shrink-0 text-[10px] tabular-nums text-[var(--turaen-ink-subtle)]">
                           {formatRelativeTimestamp(session.updatedAt)}
                         </span>
                       </button>
@@ -3276,12 +3675,12 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
               )}
             </div>
 
-            {/* Sidebar Footer: Pro Plan GPU billing (quota %, invoice, lock) */}
-            <div className="ideaai-sidebar border-t border-[#e5e7eb] p-3 space-y-1">
-              {gpuUsage.locked && (
-                <div role="alert" className="turaen-billing-locked mb-2 rounded-xl border border-[#f0c9c9] bg-[#fdf5f5] p-3">
-                  <p className="text-[11px] font-semibold text-[#a12626]">Cloud GPU paused</p>
-                  <p className="mt-1 text-[10px] leading-4 text-[#8a5a5a]">
+            {/* Sidebar Footer: plan card. Free shows quota meters; Pro shows GPU billing. */}
+            <div className="turaen-sidebar-hairline border-t p-3 space-y-1">
+              {gpuUsage.locked && isPro(plan) && (
+                <div role="alert" className="turaen-billing-locked mb-2 rounded-xl border p-3">
+                  <p className="text-[11px] font-semibold text-[var(--turaen-danger-ink)]">Cloud GPU paused</p>
+                  <p className="mt-1 text-[10px] leading-4 text-[var(--turaen-danger-muted)]">
                     Invoice <span className="font-medium">{gpuUsage.dueInvoice?.invoiceId ?? "—"}</span> for{" "}
                     <span className="font-medium tabular-nums">${Number(gpuUsage.dueInvoice?.amountUsd ?? 0).toFixed(2)}</span> is overdue
                     {gpuUsage.dueInvoice?.dueDate ? ` (due ${new Date(gpuUsage.dueInvoice.dueDate).toLocaleDateString()})` : ""}.
@@ -3297,19 +3696,59 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
                 </div>
               )}
 
+              {/* FREE PLAN: usage limits + quota meters + upgrade CTA. */}
+              {!isPro(plan) && (
+                <div className="turaen-usage-block turaen-sidebar-card w-full rounded-xl p-3 text-left">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold text-[var(--turaen-ink)]">Free plan</span>
+                    <span className="text-[10px] tabular-nums text-[var(--turaen-ink-subtle)]">
+                      {plan.localEntitlement ? "Usage ∞" : `${freeQuotaPercentValue}% used`}
+                    </span>
+                  </div>
+                  <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[var(--turaen-hairline)]">
+                    <span className="block h-full rounded-full bg-[var(--turaen-ink)]" style={{ width: `${freeQuotaPercentValue}%` }} />
+                  </div>
+                  <div className="mt-2 flex items-center justify-between text-[10px] tabular-nums text-[var(--turaen-ink-subtle)]">
+                    <span>Monthly quota</span>
+                    <span>{plan.localEntitlement ? "unlimited" : `${remainingQuotaUnits} / ${monthlyQuotaLimit} units`}</span>
+                  </div>
+                  <div className="mt-1.5 flex items-center justify-between text-[10px] tabular-nums text-[var(--turaen-ink-subtle)]">
+                    <span title="Quota cost of your current model + thinking depth.">Next request</span>
+                    <span>~{activeRequestCost} units</span>
+                  </div>
+                  <div className="mt-1.5 flex items-center justify-between border-t border-[var(--turaen-hairline-subtle)] pt-1.5 text-[10px]">
+                    <span className="text-[var(--turaen-ink-subtle)]">Cloud models</span>
+                    <span className="text-[var(--turaen-ink-muted)]" title="Lightweight / fast cloud models are included; flagship tiers need Pro.">Fast tiers</span>
+                  </div>
+                  <div className="mt-1.5 flex items-center justify-between text-[10px]">
+                    <span className="text-[var(--turaen-ink-subtle)]">Local models</span>
+                    <span className="text-[var(--turaen-ink-muted)]">≤ 3B</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => requestUpgrade("Unlock larger models, unlimited quota, and full autonomy.")}
+                    className="turaen-action-pill mt-2.5 inline-flex h-[30px] w-full items-center justify-center rounded-full text-[11px] font-semibold transition-opacity"
+                  >
+                    Upgrade to Pro
+                  </button>
+                </div>
+              )}
+
+              {/* PRO PLAN: Cloud GPU billing card. */}
+              {isPro(plan) && (
               <div
-                className="turaen-usage-block w-full rounded-xl border border-[#e5e7eb] bg-[#f8f9fa] p-3 text-left"
+                className="turaen-usage-block turaen-sidebar-card w-full rounded-xl p-3 text-left"
               >
                 <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-semibold text-[#111827]">{isPro(plan) ? "Pro Plan" : "Free Plan"}</span>
-                  <span className="text-[10px] tabular-nums text-[#9ca3af]">
+                  <span className="text-[11px] font-semibold text-[var(--turaen-ink)]">Pro Plan</span>
+                  <span className="text-[10px] tabular-nums text-[var(--turaen-ink-subtle)]">
                     {plan.localEntitlement ? "Usage ∞" : `Usage ${gpuUsagePercentValue}%`}
                   </span>
                 </div>
-                <div className="mt-2 h-1 w-full overflow-hidden rounded-full bg-[#e5e7eb]">
-                  <span className="block h-full rounded-full bg-[#111827]" style={{ width: `${gpuUsagePercentValue}%` }} />
+                <div className="mt-2 h-1 w-full overflow-hidden rounded-full bg-[var(--turaen-hairline)]">
+                  <span className="block h-full rounded-full bg-[var(--turaen-ink)]" style={{ width: `${gpuUsagePercentValue}%` }} />
                 </div>
-                <div className="mt-2 flex items-center justify-between text-[10px] tabular-nums text-[#9ca3af]">
+                <div className="mt-2 flex items-center justify-between text-[10px] tabular-nums text-[var(--turaen-ink-subtle)]">
                   <span>Cloud GPU</span>
                   <span>
                     {plan.localEntitlement
@@ -3320,17 +3759,17 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
                   </span>
                 </div>
                 {/* Self-hosted provenance: which model/GPU actually runs the job. */}
-                <div className="mt-1.5 flex items-center justify-between border-t border-[#e5e7eb] pt-1.5 text-[10px]">
-                  <span className="text-[#9ca3af]">Runs on</span>
-                  <span className="max-w-[62%] truncate text-right text-[#6b7280]" title={`${gpuUsage.servedModel ?? "self-hosted GPU"} · ${gpuUsage.gpuType ?? "on-demand"}`}>
+                <div className="mt-1.5 flex items-center justify-between border-t border-[var(--turaen-hairline-subtle)] pt-1.5 text-[10px]">
+                  <span className="text-[var(--turaen-ink-subtle)]">Runs on</span>
+                  <span className="max-w-[62%] truncate text-right text-[var(--turaen-ink-muted)]" title={`${gpuUsage.servedModel ?? "self-hosted GPU"} · ${gpuUsage.gpuType ?? "on-demand"}`}>
                     {gpuUsage.configured
                       ? `${gpuUsage.servedModel ?? "self-hosted"} · ${gpuUsage.gpuType ?? "on-demand"}`
                       : "not configured"}
                   </span>
                 </div>
                 <div className="mt-1.5 flex items-center justify-between text-[10px]">
-                  <span className="text-[#9ca3af]">Isolation</span>
-                  <span className="text-[#6b7280]" title="Your prompts stay on your rented GPU. Nothing is stored or logged.">
+                  <span className="text-[var(--turaen-ink-subtle)]">Isolation</span>
+                  <span className="text-[var(--turaen-ink-muted)]" title="Your prompts stay on your rented GPU. Nothing is stored or logged.">
                     {GPU_PRIVACY_BADGE}
                   </span>
                 </div>
@@ -3340,24 +3779,24 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
                     onClick={() => void scaleGpuToZero()}
                     disabled={gpuScaling}
                     title="Release the idle self-hosted GPU now. Nothing is billed."
-                    className="turaen-hover-pill mt-2 inline-flex h-[26px] w-full items-center justify-center rounded-full border border-[#e5e7eb] bg-white text-[10px] font-medium text-[#111827] transition-colors disabled:opacity-50"
+                    className="turaen-sidebar-row mt-2 inline-flex h-[26px] w-full items-center justify-center rounded-full border border-[var(--turaen-sidebar-card-border)] bg-[var(--turaen-surface)] text-[10px] font-medium text-[var(--turaen-ink)] disabled:opacity-50"
                   >
                     {gpuScaling ? "Releasing…" : "Scale to zero now"}
                   </button>
                 )}
                 {!plan.localEntitlement && gpuUsage.dueInvoice && (
-                  <div className="mt-1.5 flex items-center justify-between border-t border-[#e5e7eb] pt-1.5 text-[10px] tabular-nums">
-                    <span className="text-[#9ca3af]">Invoice</span>
-                    <span className={gpuUsage.locked ? "font-semibold text-[#a12626]" : "text-[#6b7280]"}>
+                  <div className="mt-1.5 flex items-center justify-between border-t border-[var(--turaen-hairline-subtle)] pt-1.5 text-[10px] tabular-nums">
+                    <span className="text-[var(--turaen-ink-subtle)]">Invoice</span>
+                    <span className={gpuUsage.locked ? "font-semibold text-[var(--turaen-danger-ink)]" : "text-[var(--turaen-ink-muted)]"}>
                       ${Number(gpuUsage.dueInvoice.amountUsd).toFixed(2)} · {gpuUsage.dueInvoice.status}
                       {gpuUsage.dueInvoice.dueDate ? ` · due ${new Date(gpuUsage.dueInvoice.dueDate).toLocaleDateString()}` : ""}
                     </span>
                   </div>
                 )}
                 {!plan.localEntitlement && !gpuUsage.dueInvoice && gpuUsage.draftAmountUsd > 0 && (
-                  <div className="mt-1.5 flex items-center justify-between border-t border-[#e5e7eb] pt-1.5 text-[10px] tabular-nums">
-                    <span className="text-[#9ca3af]">Accrued</span>
-                    <span className="text-[#6b7280]">${Number(gpuUsage.draftAmountUsd).toFixed(2)} · draft</span>
+                  <div className="mt-1.5 flex items-center justify-between border-t border-[var(--turaen-hairline-subtle)] pt-1.5 text-[10px] tabular-nums">
+                    <span className="text-[var(--turaen-ink-subtle)]">Accrued</span>
+                    <span className="text-[var(--turaen-ink-muted)]">${Number(gpuUsage.draftAmountUsd).toFixed(2)} · draft</span>
                   </div>
                 )}
                 {!gpuUsage.locked && gpuUsage.dueInvoice && gpuUsage.dueInvoice.status !== "paid" && (
@@ -3365,19 +3804,20 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
                     type="button"
                     onClick={() => void payGpuInvoice()}
                     disabled={gpuPaying}
-                    className="turaen-hover-pill mt-2 inline-flex h-[26px] w-full items-center justify-center rounded-full border border-[#e5e7eb] bg-white text-[10px] font-medium text-[#111827] transition-colors disabled:opacity-50"
+                    className="turaen-sidebar-row mt-2 inline-flex h-[26px] w-full items-center justify-center rounded-full border border-[var(--turaen-sidebar-card-border)] bg-[var(--turaen-surface)] text-[10px] font-medium text-[var(--turaen-ink)] disabled:opacity-50"
                   >
                     {gpuPaying ? "Paying…" : "Pay Invoice"}
                   </button>
                 )}
                 {gpuBillingNotice && (
-                  <p role="status" className="mt-2 text-[10px] leading-4 text-[#6b7280]">{gpuBillingNotice}</p>
+                  <p role="status" className="mt-2 text-[10px] leading-4 text-[var(--turaen-ink-muted)]">{gpuBillingNotice}</p>
                 )}
               </div>
+              )}
               <button
                 type="button"
                 onClick={() => setFeedbackModalOpen(true)}
-                className="turaen-hover-pill flex h-[32px] w-full items-center gap-2 rounded-lg px-3 text-xs font-medium text-[#6b7280] transition-colors hover:text-[#111827]"
+                className="turaen-sidebar-row flex h-[32px] w-full items-center gap-2 rounded-lg px-3 text-xs font-medium"
               >
                 <MessageSquare size={13} strokeWidth={1.5} />
                 <span>Give Feedback</span>
@@ -3388,7 +3828,7 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
                   setSettingsTab("general")
                   setIsSettingsOpen(true)
                 }}
-                className="turaen-hover-pill flex h-[32px] w-full items-center gap-2 rounded-lg px-3 text-xs font-medium text-[#6b7280] transition-colors hover:text-[#111827]"
+                className="turaen-sidebar-row flex h-[32px] w-full items-center gap-2 rounded-lg px-3 text-xs font-medium"
               >
                 <Settings2 size={13} strokeWidth={1.5} />
                 <span>Settings</span>
@@ -3400,20 +3840,76 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
         {/* ========================================================= */}
         {/* MAIN VIEW AREA                                            */}
         {/* ========================================================= */}
-        <main className="ideaai-canvas relative flex min-w-0 flex-1 flex-col overflow-hidden">
-          {/* CENTER CONTENT: EMPTY STATE (REFERENCE 8) OR ACTIVE CONVERSATION */}
-          {messages.length === 0 ? (
+        <main className={`ideaai-canvas relative flex min-w-0 flex-1 flex-col overflow-hidden ${sidebarOpen ? "rounded-tl-xl" : ""}`}>
+          {/* CENTER CONTENT: FRESH WELCOME VIEW OR ACTIVE CONVERSATION */}
+          {messages.length === 0 || freshWelcome ? (
             <section className="flex min-h-0 flex-1 flex-col overflow-hidden justify-between">
-              <div className="grid min-h-0 flex-1 place-items-center px-5 pt-8 text-center sm:pt-12">
-                <div className="turaen-welcome flex flex-col items-center gap-6 max-w-xl">
+              <div className="grid min-h-0 flex-1 place-items-center overflow-y-auto px-5 pt-6 text-center sm:pt-10">
+                <div className="turaen-welcome flex w-full max-w-2xl flex-col items-center gap-6">
                   {/* Animated Turaen arch mark: larger, prominent, gentle breathing float + sheen. */}
-                  <div className="relative grid h-28 w-28 place-items-center">
-                    <TuraenLogo className="turaen-arch-mark h-20 w-20 text-[#111827]" />
+                  <div className="relative grid h-24 w-24 place-items-center">
+                    <TuraenLogo className="turaen-arch-mark h-16 w-16 text-[var(--turaen-ink)]" />
                     <span aria-hidden="true" className="turaen-sheen pointer-events-none absolute inset-0 rounded-3xl" />
                   </div>
-                  <h1 className="headline-display tracking-tight text-[#111827]">
-                    Welcome back{userName ? `, ${userName}` : ""}. Where should we pick up?
-                  </h1>
+                  <div className="flex flex-col gap-2">
+                    <h1 className="headline-display text-[clamp(1.6rem,3vw,2.1rem)] tracking-tight text-[var(--turaen-ink)]">
+                      {isAuthenticated ? `Welcome back${userName ? `, ${userName}` : ""}.` : "Welcome to Turaen."}
+                    </h1>
+                    <p className="body-md text-[var(--turaen-ink-muted)]">
+                      Your autonomous engineering workspace. Point it at a project and let it plan, edit, run, and verify.
+                    </p>
+                  </div>
+
+                  {/* Quick starter actions. */}
+                  <div className="grid w-full grid-cols-1 gap-2 sm:grid-cols-2">
+                    {quickStarters.map((starter) => (
+                      <button
+                        key={starter.label}
+                        type="button"
+                        onClick={() => runQuickStarter(starter.prompt)}
+                        className="turaen-welcome-card turaen-sidebar-card flex flex-col gap-1 rounded-2xl px-4 py-3.5 text-left transition-colors"
+                      >
+                        <span className="text-[13px] font-semibold text-[var(--turaen-ink)]">{starter.label}</span>
+                        <span className="text-[12px] leading-5 text-[var(--turaen-ink-muted)]">{starter.detail}</span>
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* On-demand recent sessions trigger. */}
+                  {recentSessions.length > 0 && (
+                    <div className="w-full">
+                      <button
+                        type="button"
+                        onClick={() => setShowRecentSessions((open) => !open)}
+                        aria-expanded={showRecentSessions}
+                        className="turaen-hover-pill inline-flex items-center gap-2 rounded-full border border-[var(--turaen-hairline-subtle)] px-3.5 py-1.5 text-[12px] font-medium text-[var(--turaen-ink-muted)]"
+                      >
+                        <History size={13} strokeWidth={1.5} />
+                        Recent sessions
+                        <svg viewBox="0 0 20 20" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" className={`transition-transform ${showRecentSessions ? "rotate-180" : ""}`} aria-hidden="true"><path d="M5 8l5 5 5-5" /></svg>
+                      </button>
+                      {showRecentSessions && (
+                        <div className="mt-3 space-y-1.5 text-left">
+                          {recentSessions.map((session) => (
+                            <button
+                              key={session.id}
+                              type="button"
+                              onClick={() => openChat(session)}
+                              className="turaen-sidebar-row flex w-full items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 text-left"
+                            >
+                              <span className="flex min-w-0 items-center gap-2">
+                                <MessageSquare size={13} className="shrink-0 text-[var(--turaen-ink-subtle)]" strokeWidth={1.5} />
+                                <span className="min-w-0 truncate text-[13px] text-[var(--turaen-ink)]">{session.title}</span>
+                              </span>
+                              <span className="shrink-0 text-[11px] tabular-nums text-[var(--turaen-ink-subtle)]">
+                                {formatRelativeTimestamp(session.updatedAt)}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
               <div className="mx-auto w-full max-w-3xl shrink-0 px-4 pb-6 sm:px-6">{renderComposer()}</div>
@@ -3423,14 +3919,14 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
               {(() => {
                 const firstUser = renderedMessages.find((message) => message.role === "user")
                 const promptLabel = firstUser?.content?.replace(/\s+/g, " ").trim() || "Working session"
-                return <header className="turaen-prompt-header flex shrink-0 items-center gap-3 border-b border-[#e5e7eb] bg-[#ffffff] px-4 py-3 sm:px-6">
-                  <span className="grid h-6 w-6 shrink-0 place-items-center rounded-full border border-[#e5e7eb] bg-[#f8f9fa] text-[#6b7280]"><Sparkles size={12} strokeWidth={1.5} /></span>
-                  <span className="min-w-0 flex-1 truncate text-[12px] text-[#6b7280]">{promptLabel}</span>
-                  {planSteps.length > 0 && <button type="button" onClick={() => { setInspectorTab("plan"); setInspectorOpen(true) }} className="turaen-hover-pill shrink-0 rounded-full border border-[#e5e7eb] bg-[#f8f9fa] px-2.5 py-1 text-[10px] font-medium text-[#6b7280] transition-colors">{planSteps.length} steps</button>}
+                return <header className="turaen-prompt-header flex shrink-0 items-center gap-3 border-b border-[var(--turaen-hairline-subtle)] bg-[var(--turaen-surface)] px-4 py-3 sm:px-6">
+                  <span className="grid h-6 w-6 shrink-0 place-items-center rounded-full border border-[var(--turaen-hairline-subtle)] bg-[var(--turaen-surface-muted)] text-[var(--turaen-ink-muted)]"><Sparkles size={12} strokeWidth={1.5} /></span>
+                  <span className="min-w-0 flex-1 truncate text-[12px] text-[var(--turaen-ink-muted)]">{promptLabel}</span>
+                  {planSteps.length > 0 && <button type="button" onClick={() => { setInspectorTab("plan"); setInspectorOpen(true) }} className="turaen-hover-pill shrink-0 rounded-full border border-[var(--turaen-hairline-subtle)] bg-[var(--turaen-surface-muted)] px-2.5 py-1 text-[10px] font-medium text-[var(--turaen-ink-muted)] transition-colors">{planSteps.length} steps</button>}
                 </header>
               })()}
-              <div ref={chatViewportRef} className="min-h-0 flex-1 overflow-y-auto px-4 py-8 sm:px-8 sm:py-10">
-                {userTurns.length > 0 && <nav aria-label="Conversation turns" className="absolute left-0 top-1/2 z-20 hidden w-3 -translate-y-1/2 flex-col items-center gap-1.5 md:flex">{userTurns.map((turn, turnIndex) => <button key={turn.id} type="button" onClick={() => scrollToTurn(turn.id)} title={turn.content.slice(0, 120)} aria-label={`Jump to turn ${turnIndex + 1}`} className={`group relative h-0.5 rounded-full transition-all ${activeTurnId === turn.id ? "w-3 bg-[#111827]" : "w-2 bg-[#d1d5db] hover:w-3 hover:bg-[#9ca3af]"}`}><span className="pointer-events-none absolute left-4 top-1/2 hidden w-52 -translate-y-1/2 rounded-lg border border-[#e5e7eb] bg-white px-2.5 py-2 text-left text-[10px] leading-4 text-[#4b5563] shadow-xl group-hover:block">{turn.content.slice(0, 140)}{turn.content.length > 140 ? "…" : ""}</span></button>)}</nav>}
+              <div ref={chatViewportRef} className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-8 sm:px-8 sm:py-10">
+                {userTurns.length > 0 && <nav aria-label="Conversation turns" className="absolute left-0 top-1/2 z-20 hidden w-3 -translate-y-1/2 flex-col items-center gap-1.5 md:flex">{userTurns.map((turn, turnIndex) => <button key={turn.id} type="button" onClick={() => scrollToTurn(turn.id)} title={turn.content.slice(0, 120)} aria-label={`Jump to turn ${turnIndex + 1}`} className={`group relative h-0.5 rounded-full transition-all ${activeTurnId === turn.id ? "w-3 bg-[var(--turaen-ink)]" : "w-2 bg-[var(--turaen-hairline)] hover:w-3 hover:bg-[var(--turaen-ink-subtle)]"}`}><span className="pointer-events-none absolute left-4 top-1/2 hidden w-52 -translate-y-1/2 rounded-lg border border-[var(--turaen-hairline)] bg-[var(--turaen-surface)] px-2.5 py-2 text-left text-[10px] leading-4 text-[var(--turaen-ink-muted)] shadow-xl group-hover:block">{turn.content.slice(0, 140)}{turn.content.length > 140 ? "…" : ""}</span></button>)}</nav>}
                 <div className="mx-auto w-full max-w-3xl space-y-6 pb-6">
                   {renderedMessages.map((message, index) => (
                     <motion.div
@@ -3445,12 +3941,12 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
                       <div
                         className={`ideaai-message-content min-w-0 max-w-[90%] break-words select-text text-sm leading-6 ${
                           message.role === "user"
-                            ? "rounded-[18px] border border-[#e5e7eb] bg-[#f1f3f5] px-4 py-3 text-[#111827]"
-                            : "text-[#111827]"
+                            ? "rounded-2xl border border-[var(--turaen-hairline-subtle)] bg-[var(--turaen-surface-muted)] px-4 py-3 text-[var(--turaen-ink)]"
+                            : "text-[var(--turaen-ink)]"
                         }`}
                       >
                         <div className="flex items-start gap-2">
-                          {message.role === "assistant" && <TuraenLogo className="mt-1 h-4 w-4 shrink-0 text-[#111827]" />}
+                          {message.role === "assistant" && <TuraenLogo className="mt-1 h-4 w-4 shrink-0 text-[var(--turaen-ink)]" />}
                           <div className="min-w-0 flex-1">
                             {message.role === "user" && message.attachments && message.attachments.length > 0 && (
                               <div className="mb-2 flex flex-wrap gap-2">
@@ -3485,20 +3981,23 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
                             />
                           </div>
                         </div>
-                        {message.role === "assistant" && <div className="mt-2 flex flex-wrap items-center gap-1 border-t border-[#e5e7eb] pt-2 text-[#9ca3af]">{(message.model || message.durationSeconds !== undefined) && <span className="mr-1 inline-flex items-center gap-1.5 pl-1 text-[10px] text-[#9ca3af]">{message.model && <span className="max-w-[160px] truncate">{message.model}</span>}{message.durationSeconds !== undefined && <span className="tabular-nums">· {Math.max(1, Math.round(message.durationSeconds))}s</span>}</span>}
-                          <button type="button" onClick={() => void copyResponse(message)} title="Copy full response" aria-label="Copy full response" className="turaen-hover-pill inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[10px]">{copiedMessageId === message.id ? <Check size={12} /> : <Clipboard size={12} />}<span>{copiedMessageId === message.id ? "Copied" : "Copy"}</span></button>
-                          <button type="button" onClick={() => void recordFeedback(message, "like", messages.findIndex((item) => item.id === message.id))} title="Good response" aria-label="Good response" className={`turaen-hover-pill inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[10px] ${feedbackByMessage[message.id] === "like" ? "text-emerald-600" : ""}`}><ThumbsUp size={12} /><span>Good response</span></button>
-                          <button type="button" onClick={() => void recordFeedback(message, "unlike", messages.findIndex((item) => item.id === message.id))} title="Bad response" aria-label="Bad response" className={`turaen-hover-pill inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[10px] ${feedbackByMessage[message.id] === "unlike" ? "text-red-600" : ""}`}><ThumbsDown size={12} /><span>Bad response</span></button>
-                          <button type="button" title="More actions" aria-label="More actions" className="turaen-hover-pill ml-auto grid h-6 w-6 place-items-center rounded-md text-[12px] leading-none text-[#9ca3af] hover:text-[#4b5563]">···</button>
+                        {message.role === "assistant" && !(turnActive && index === renderedMessages.length - 1) && <div className="mt-2 flex flex-wrap items-center gap-1 border-t border-[var(--turaen-hairline-subtle)] pt-2 text-[var(--turaen-ink-subtle)]">{(message.model || message.durationSeconds !== undefined) && <span className="mr-1 inline-flex items-center gap-1.5 pl-1 text-[10px] text-[var(--turaen-ink-subtle)]">{message.model && <span className="max-w-[160px] truncate">{message.model}</span>}{message.durationSeconds !== undefined && <span className="tabular-nums">· {Math.max(1, Math.round(message.durationSeconds))}s</span>}</span>}
+                          <button type="button" onClick={() => void copyResponse(message)} title="Copy full response" aria-label="Copy full response" className="turaen-hover-pill inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[10px] transition-colors hover:text-[var(--turaen-ink)]">{copiedMessageId === message.id ? <Check size={12} /> : <Clipboard size={12} />}<span>{copiedMessageId === message.id ? "Copied" : "Copy"}</span></button>
+                          <button type="button" onClick={() => void recordFeedback(message, "like", messages.findIndex((item) => item.id === message.id))} title="Good response" aria-label="Good response" className={`turaen-hover-pill inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[10px] transition-colors hover:text-[var(--turaen-ink)] ${feedbackByMessage[message.id] === "like" ? "text-emerald-600 dark:text-emerald-400" : ""}`}><ThumbsUp size={12} /><span>Good response</span></button>
+                          <button type="button" onClick={() => void recordFeedback(message, "unlike", messages.findIndex((item) => item.id === message.id))} title="Bad response" aria-label="Bad response" className={`turaen-hover-pill inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[10px] transition-colors hover:text-[var(--turaen-ink)] ${feedbackByMessage[message.id] === "unlike" ? "text-rose-600 dark:text-rose-400" : ""}`}><ThumbsDown size={12} /><span>Bad response</span></button>
+                          <button type="button" title="More actions" aria-label="More actions" className="turaen-hover-pill ml-auto grid h-6 w-6 place-items-center rounded-md text-[12px] leading-none text-[var(--turaen-ink-subtle)] transition-colors hover:text-[var(--turaen-ink)]">···</button>
                         </div>}
                       </div>
                     </motion.div>
                   ))}
-                  {status === "submitted" && (
-                    <div className="flex items-center gap-2 px-1 py-2 text-xs text-[#6b7280]">
-                      <IdeaAILogo className="h-4 w-4 opacity-50 grayscale" />
-                      <span className="rounded-full border border-[#e5e7eb] px-2 py-0.5 font-medium">{activeBrand}</span>
-                      <span>Working… {Math.max(1, thinkingSeconds)}s</span>
+                  {turnActive && (
+                    <div className="flex items-center gap-2 px-1 py-2 text-xs text-[var(--turaen-ink-muted)]" role="status" aria-live="polite" aria-label={activityLabel}>
+                      <IdeaAILogo className="h-4 w-4 animate-pulse opacity-50 grayscale" />
+                      <span className="rounded-full border border-[var(--turaen-hairline-subtle)] px-2 py-0.5 font-medium">{activeBrand}</span>
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--turaen-ink-subtle)]" aria-hidden="true" />
+                        <span className="truncate">{activityLabel} {Math.max(0, thinkingSeconds)}s</span>
+                      </span>
                     </div>
                   )}
                   <div ref={messagesEndRef} />
@@ -3520,9 +4019,9 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
           />
         )}
         {inspectorOpen && gitPullRequestUrl && (
-          <div className="pointer-events-auto absolute bottom-4 right-4 z-20 rounded-xl border border-emerald-500/30 bg-white px-3 py-2 text-xs shadow-xl">
-            <span className="mr-2 text-[#6b7280]">Pull Request ready</span>
-            <a href={gitPullRequestUrl} target="_blank" rel="noreferrer" className="font-medium text-emerald-600 underline underline-offset-2">Open on GitHub</a>
+          <div className="pointer-events-auto absolute bottom-4 right-4 z-20 rounded-xl border border-emerald-500/30 bg-[var(--turaen-surface)] px-3 py-2 text-xs shadow-xl">
+            <span className="mr-2 text-[var(--turaen-ink-muted)]">Pull Request ready</span>
+            <a href={gitPullRequestUrl} target="_blank" rel="noreferrer" className="font-medium text-emerald-600 dark:text-emerald-400 underline underline-offset-2">Open on GitHub</a>
           </div>
         )}
       </div>
@@ -3534,14 +4033,14 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
             role="dialog"
             aria-modal="true"
             aria-labelledby="project-edit-title"
-            className="turaen-settings-dialog w-full max-w-xl p-6 text-[#111827]"
+            className="turaen-settings-dialog w-full max-w-xl p-6 text-[var(--turaen-ink)]"
           >
             <div className="flex items-start justify-between">
               <div>
-                <p className="text-[10px] font-semibold uppercase tracking-[0.15em] text-[#9ca3af]">
+                <p className="text-[10px] font-semibold uppercase tracking-[0.15em] text-[var(--turaen-ink-subtle)]">
                   Workspace project
                 </p>
-                <h2 id="project-edit-title" className="mt-1 headline-md text-xl font-medium tracking-tight text-[#111827]">
+                <h2 id="project-edit-title" className="mt-1 headline-md text-xl font-medium tracking-tight text-[var(--turaen-ink)]">
                   Edit project
                 </h2>
               </div>
@@ -3549,37 +4048,37 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
                 type="button"
                 onClick={() => setEditingProject(null)}
                 aria-label="Close"
-                className="turaen-hover-pill grid h-8 w-8 place-items-center rounded-lg text-[#9ca3af] hover:text-[#111827]"
+                className="turaen-hover-pill grid h-8 w-8 place-items-center rounded-lg text-[var(--turaen-ink-subtle)] hover:text-[var(--turaen-ink)]"
               >
                 ×
               </button>
             </div>
-            <label className="mt-5 block text-xs font-medium text-[#6b7280]">
+            <label className="mt-5 block text-xs font-medium text-[var(--turaen-ink-muted)]">
               Project name
               <input
                 value={draftProjectName}
                 onChange={(event) => setDraftProjectName(event.target.value)}
-                className="mt-2 w-full h-[40px] rounded-full border border-[#e5e7eb] bg-transparent px-4 text-sm text-[#111827] outline-none focus:border-[#111827]"
+                className="mt-2 w-full h-[40px] rounded-full border border-[var(--turaen-hairline-subtle)] bg-transparent px-4 text-sm text-[var(--turaen-ink)] outline-none focus:border-[var(--turaen-ink)]"
               />
             </label>
             <div className="mt-5 flex items-center justify-between">
-              <h3 className="text-xs font-semibold text-[#6b7280]">Source folders</h3>
-              <span className="text-[10px] text-[#9ca3af]">{draftProjectFolders.length}</span>
+              <h3 className="text-xs font-semibold text-[var(--turaen-ink-muted)]">Source folders</h3>
+              <span className="text-[10px] text-[var(--turaen-ink-subtle)]">{draftProjectFolders.length}</span>
             </div>
-            <div className="mt-2 max-h-48 overflow-y-auto rounded-[16px] border border-[#e5e7eb] bg-[#f8f9fa]">
+            <div className="mt-2 max-h-48 overflow-y-auto rounded-[16px] border border-[var(--turaen-hairline-subtle)] bg-[var(--turaen-surface-muted)]">
               {draftProjectFolders.map((folder) => (
                 <div
                   key={folder}
-                  className="flex items-center gap-3 border-b border-[#e5e7eb] px-4 py-3 last:border-b-0"
+                  className="flex items-center gap-3 border-b border-[var(--turaen-hairline-subtle)] px-4 py-3 last:border-b-0"
                 >
-                  <span className="min-w-0 flex-1 truncate text-xs text-[#4b5563]" title={folder}>
+                  <span className="min-w-0 flex-1 truncate text-xs text-[var(--turaen-ink-muted)]" title={folder}>
                     {folder.split(/[\\/]/).filter(Boolean).pop() || folder}
                   </span>
                   <button
                     type="button"
                     onClick={() => setDraftProjectFolders((items) => items.filter((item) => item !== folder))}
                     aria-label={`Remove ${folder}`}
-                    className="turaen-hover-pill grid h-7 w-7 place-items-center rounded-lg text-[#9ca3af] hover:text-[#111827]"
+                    className="turaen-hover-pill grid h-7 w-7 place-items-center rounded-lg text-[var(--turaen-ink-subtle)] hover:text-[var(--turaen-ink)]"
                   >
                     ×
                   </button>
@@ -3588,7 +4087,7 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
               <button
                 type="button"
                 onClick={handleFolderSelect}
-                className="turaen-hover-pill flex w-full items-center gap-3 px-4 py-3 text-left text-xs text-[#6b7280]"
+                className="turaen-hover-pill flex w-full items-center gap-3 px-4 py-3 text-left text-xs text-[var(--turaen-ink-muted)]"
               >
                 <span className="text-sm">＋</span>Add source folder
               </button>
@@ -3609,7 +4108,7 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
                 <button
                   type="button"
                   onClick={() => setEditingProject(null)}
-                  className="turaen-hover-pill rounded-full px-4 py-2 text-xs text-[#6b7280]"
+                  className="turaen-hover-pill rounded-full px-4 py-2 text-xs text-[var(--turaen-ink-muted)]"
                 >
                   Cancel
                 </button>
@@ -3633,22 +4132,22 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
             role="dialog"
             aria-modal="true"
             aria-labelledby="approval-title"
-            className="turaen-settings-dialog w-full max-w-md p-5 text-[#111827]"
+            className="turaen-settings-dialog w-full max-w-md p-5 text-[var(--turaen-ink)]"
           >
-            <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-[#9ca3af]">
+            <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-[var(--turaen-ink-subtle)]">
               Agent approval
             </p>
-            <h2 id="approval-title" className="mt-2 text-lg font-semibold tracking-tight text-[#111827]">
+            <h2 id="approval-title" className="mt-2 text-lg font-semibold tracking-tight text-[var(--turaen-ink)]">
               {pendingApproval.title}
             </h2>
-            <pre className="mt-4 max-h-48 overflow-auto rounded-[14px] border border-[#e5e7eb] bg-[#f8f9fa] p-3 text-xs leading-5 text-[#4b5563] font-mono">
+            <pre className="mt-4 max-h-48 overflow-auto rounded-[14px] border border-[var(--turaen-hairline-subtle)] bg-[var(--turaen-surface-muted)] p-3 text-xs leading-5 text-[var(--turaen-ink-muted)] font-mono">
               {pendingApproval.detail}
             </pre>
             <div className="mt-5 flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => resolveApproval(false)}
-                className="turaen-hover-pill h-[36px] px-4 rounded-full text-xs text-[#6b7280]"
+                className="turaen-hover-pill h-[36px] px-4 rounded-full text-xs text-[var(--turaen-ink-muted)]"
               >
                 Decline
               </button>
@@ -3682,6 +4181,7 @@ ${truncated ? `(summary truncated to stay within ${maxWords} words for compact m
               <GetStartedGate
                 onAuthenticated={handleGateAuthenticated}
                 onContinueAsGuest={continueAsGuest}
+                onViewPlans={() => { setSettingsTab("provider-account"); setIsSettingsOpen(true) }}
                 reason={authGateReason}
               />
             </div>

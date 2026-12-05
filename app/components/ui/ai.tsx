@@ -1,5 +1,3 @@
-import { Ai } from '@/components/ui/Ai';
-
 const Ai = () => {
   return (
     <div className="bg-[var(--card)]/10 backdrop-blur-md p-4 rounded-md shadow-md">

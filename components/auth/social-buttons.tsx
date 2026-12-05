@@ -6,10 +6,12 @@ import { auth } from "@/lib/firebase"
 import { GoogleAuthProvider, signInWithPopup } from "firebase/auth"
 import { createSession } from "@/lib/api/auth"
 import { Loader2 } from "lucide-react"
+import { DesktopAuthRedirect, resolvePostAuthDestination } from "./desktop-auth-redirect"
 
 export function SocialButtons() {
   const router = useRouter()
   const [isGoogleLoading, setIsGoogleLoading] = useState(false)
+  const [pendingDesktopUrl, setPendingDesktopUrl] = useState<string | null>(null)
 
   const handleGoogleLogin = async () => {
     setIsGoogleLoading(true)
@@ -18,15 +20,21 @@ export function SocialButtons() {
       const userCredential = await signInWithPopup(auth, provider)
       const idToken = await userCredential.user.getIdToken()
       await createSession(idToken)
-      
-      const params = new URLSearchParams(window.location.search)
-      const redirect = params.get("redirect") || "/dashboard"
-      router.push(redirect)
+
+      // Desktop hand-off returns to the Turaen app via `turaen://auth-callback`.
+      const destination = await resolvePostAuthDestination(userCredential.user, "/dashboard")
+      if (destination.mode === "desktop") {
+        setPendingDesktopUrl(destination.url)
+        return
+      }
+      router.push(destination.path)
     } catch (error) {
       console.error("Google sign in failed:", error)
       setIsGoogleLoading(false)
     }
   }
+
+  if (pendingDesktopUrl) return <DesktopAuthRedirect callbackUrl={pendingDesktopUrl} />
 
   return (
     <div className="flex flex-col gap-3">

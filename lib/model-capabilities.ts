@@ -39,6 +39,42 @@ export const AZURE_FOUNDRY_MAX_OUTPUT_TOKENS = 128_000 as const
 export const AZURE_FOUNDRY_PARAMETER_COUNT = "552B MoE" as const
 
 /**
+ * GPT-6.2 Astra — the second approved cloud model.
+ *
+ * Served through the Azure OpenAI **Responses** surface (not the legacy
+ * chat-completions `v1` surface). Its endpoint is read strictly from the
+ * `AZURE_OPENAI_RESPONSES_ENDPOINT` environment variable; the deployment is
+ * selected with the `model` field (`gpt-6.2-astra`). No endpoint or key is ever
+ * hardcoded.
+ */
+export const AZURE_RESPONSES_MODEL = "gpt-6.2-astra" as const
+
+/** Environment variable that holds the Azure OpenAI Responses endpoint URL. */
+export const AZURE_OPENAI_RESPONSES_ENDPOINT_ENV = "AZURE_OPENAI_RESPONSES_ENDPOINT" as const
+
+/** Human readable selector label for GPT-6.2 Astra. */
+export const AZURE_RESPONSES_MODEL_LABEL = "GPT-6.2 Astra" as const
+
+/** Advertised context window for GPT-6.2 Astra (tokens). */
+export const AZURE_RESPONSES_CONTEXT_WINDOW = 200_000 as const
+
+/** Maximum output tokens GPT-6.2 Astra may emit per completion. */
+export const AZURE_RESPONSES_MAX_OUTPUT_TOKENS = 64_000 as const
+
+/**
+ * Returns true only for the approved GPT-6.2 Astra model id.
+ *
+ * Matching is case-insensitive, ignores surrounding whitespace, and accepts the
+ * UI display label (`GPT-6.2 Astra`) so selector labels and payload ids
+ * converge on the same deployment.
+ */
+export function isAstraModel(modelName: string): boolean {
+  const value = normalizeCloudModelId(modelName)
+  if (!value) return false
+  return value === AZURE_RESPONSES_MODEL.toLowerCase() || value === AZURE_RESPONSES_MODEL_LABEL.toLowerCase()
+}
+
+/**
  * Returns true only for the single approved cloud model id.
  *
  * Matching is case-insensitive and ignores surrounding whitespace so that

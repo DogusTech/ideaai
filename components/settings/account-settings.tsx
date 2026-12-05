@@ -6,6 +6,7 @@ import { sendPasswordResetEmail, deleteUser } from "firebase/auth"
 import { auth } from "@/lib/firebase"
 import { logout } from "@/lib/api/auth"
 import { useRouter } from "next/navigation"
+import { readStorage, removeStorage, writeStorage } from "@/lib/storage-keys"
 
 export function AccountSettings() {
   const router = useRouter()
@@ -18,7 +19,7 @@ export function AccountSettings() {
 
   useEffect(() => {
     // Load the existing API key when the component mounts.
-    const storedKey = localStorage.getItem("ideaai_api_key")
+    const storedKey = readStorage("turaen_api_key")
     if (storedKey) {
       setApiKey(storedKey)
     }
@@ -27,9 +28,9 @@ export function AccountSettings() {
   const handleSaveApiKey = () => {
     setSaveKeyStatus("saving")
     if (apiKey.trim() === "") {
-      localStorage.removeItem("ideaai_api_key")
+      removeStorage("turaen_api_key")
     } else {
-      localStorage.setItem("ideaai_api_key", apiKey.trim())
+      writeStorage("turaen_api_key", apiKey.trim())
     }
     
     setTimeout(() => {

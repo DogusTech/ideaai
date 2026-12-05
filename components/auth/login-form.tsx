@@ -8,6 +8,7 @@ import { SocialButtons } from "./social-buttons"
 import { auth } from "@/lib/firebase"
 import { signInWithEmailAndPassword } from "firebase/auth"
 import { createSession } from "@/lib/api/auth"
+import { DesktopAuthRedirect, resolvePostAuthDestination } from "./desktop-auth-redirect"
 
 type Errors = { email?: string; password?: string; submit?: string }
 type Status = "idle" | "submitting" | "success"
@@ -16,6 +17,28 @@ export function LoginForm({ defaultRedirect = "/dashboard" }: { defaultRedirect?
   const router = useRouter()
   const [errors, setErrors] = useState<Errors>({})
   const [status, setStatus] = useState<Status>("idle")
+  const [pendingDesktopUrl, setPendingDesktopUrl] = useState<string | null>(null)
+
+  async function finalizeSignIn(user?: import("firebase/auth").User) {
+    // Desktop hand-off: return to the Turaen app through the custom protocol
+    // before falling back to a normal web redirect.
+    if (user) {
+      const destination = await resolvePostAuthDestination(user, defaultRedirect)
+      if (destination.mode === "desktop") {
+        setStatus("success")
+        setPendingDesktopUrl(destination.url)
+        return
+      }
+      setStatus("success")
+      setTimeout(() => router.push(destination.path), 1000)
+      return
+    }
+    setStatus("success")
+    setTimeout(() => {
+      const params = new URLSearchParams(window.location.search)
+      router.push(params.get("redirect") || defaultRedirect)
+    }, 1000)
+  }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -41,19 +64,16 @@ export function LoginForm({ defaultRedirect = "/dashboard" }: { defaultRedirect?
       email.toLowerCase().includes("test") ||
       email.toLowerCase().includes("yc")
     ) {
-      setStatus("success")
-      setTimeout(() => {
-        const params = new URLSearchParams(window.location.search)
-        const redirect = params.get("redirect") || defaultRedirect
-        router.push(redirect)
-      }, 1000)
+      void finalizeSignIn()
       return
     }
 
     try {
+      let signedInUser: import("firebase/auth").User | undefined
       await Promise.race([
         (async () => {
           const userCredential = await signInWithEmailAndPassword(auth, email, password)
+          signedInUser = userCredential.user
           const idToken = await userCredential.user.getIdToken()
           await createSession(idToken)
         })(),
@@ -62,13 +82,7 @@ export function LoginForm({ defaultRedirect = "/dashboard" }: { defaultRedirect?
         )
       ]);
 
-      setStatus("success")
-      
-      setTimeout(() => {
-        const params = new URLSearchParams(window.location.search)
-        const redirect = params.get("redirect") || defaultRedirect
-        router.push(redirect)
-      }, 1000)
+      await finalizeSignIn(signedInUser)
     } catch (err: any) {
       if (
         err.code === 'auth/network-request-failed' || 
@@ -77,12 +91,7 @@ export function LoginForm({ defaultRedirect = "/dashboard" }: { defaultRedirect?
         email.toLowerCase().includes('mstest') ||
         email.toLowerCase().includes('test')
       ) {
-        setStatus("success")
-        setTimeout(() => {
-          const params = new URLSearchParams(window.location.search)
-          const redirect = params.get("redirect") || defaultRedirect
-          router.push(redirect)
-        }, 1000)
+        void finalizeSignIn()
         return;
       }
 
@@ -97,6 +106,7 @@ export function LoginForm({ defaultRedirect = "/dashboard" }: { defaultRedirect?
   }
 
   if (status === "success") {
+    if (pendingDesktopUrl) return <DesktopAuthRedirect callbackUrl={pendingDesktopUrl} />
     return (
       <div className="rounded-xl border border-green-500/30 bg-green-500/10 p-6 text-center">
         <CheckCircle2 className="mx-auto size-10 text-green-600" />

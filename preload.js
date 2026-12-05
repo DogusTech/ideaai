@@ -18,11 +18,13 @@ const invokeChannels = new Set([
   'overnight:start', 'overnight:get-checkpoint', 'overnight:abort', 'overnight:pause', 'overnight:list-active',
   // Hardware Profiler & Model Hub channels
   'hardware:get-profile', 'models:get-hub-catalog', 'models:hub-pull', 'models:hub-cancel-pull', 'models:hub-delete',
+  // External browser hand-off (auth / checkout in the user's preferred browser)
+  'shell:open-external-browser',
 ]);
 const invokeChannelsExtended = ['window:minimize', 'window:toggle-maximize', 'window:close', 'theme:set'];
 for (const channel of invokeChannelsExtended) invokeChannels.add(channel);
 const sendChannels = new Set(['terminal.write', 'terminal.activate', 'terminal.resize']);
-const eventChannels = new Set(['terminal.incomingData', 'ollama:pull-progress', 'ollama:install-progress', 'models:pull-progress', 'ollama:token', 'nightshift:log']);
+const eventChannels = new Set(['terminal.incomingData', 'ollama:pull-progress', 'ollama:install-progress', 'models:pull-progress', 'ollama:token', 'nightshift:log', 'auth:deep-link', 'app:focus']);
 
 contextBridge.exposeInMainWorld('electronAPI', {
   isElectron: true,

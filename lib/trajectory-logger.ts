@@ -6,6 +6,8 @@
  * benchmarked against successful ones. Stored in localStorage (client side).
  */
 
+import { readStorage, writeStorage } from "./storage-keys"
+
 export interface TrajectoryStep {
   id: string
   ts: number
@@ -31,14 +33,41 @@ export interface TrajectoryLog {
   finalVerdict?: "passed" | "failed" | "blocked"
 }
 
-const TRAJECTORY_KEY = "ideaai_trajectory_log"
+const TRAJECTORY_KEY = "turaen_trajectory_log"
+
+/** Keep the persisted log bounded so tool stdout never blows the localStorage quota. */
+const MAX_TRAJECTORY_RUNS = 25
+const MAX_STEPS_PER_RUN = 200
+const MAX_TOOL_OUTPUT_CHARS = 2_000
+
+/** Clamp oversized tool output inside a step before it is persisted. */
+function capStepOutput(step: TrajectoryStep): TrajectoryStep {
+  if (!step.toolOutput || typeof step.toolOutput !== "object") return step
+  const capped: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(step.toolOutput)) {
+    if (typeof value === "string" && value.length > MAX_TOOL_OUTPUT_CHARS) {
+      capped[key] = `${value.slice(0, MAX_TOOL_OUTPUT_CHARS)}… [truncated]`
+    } else {
+      capped[key] = value
+    }
+  }
+  return { ...step, toolOutput: capped }
+}
+
+/** Persist the (already-bounded) log array without ever throwing. */
+function persistLogs(logs: TrajectoryLog[]): void {
+  const bounded = logs.slice(-MAX_TRAJECTORY_RUNS).map((log) => ({
+    ...log,
+    steps: log.steps.slice(-MAX_STEPS_PER_RUN).map(capStepOutput),
+  }))
+  writeStorage(TRAJECTORY_KEY, JSON.stringify(bounded))
+}
 
 /** Load all trajectory logs. */
 export function loadTrajectoryLogs(): TrajectoryLog[] {
-  if (typeof window === "undefined") return []
+  const raw = readStorage(TRAJECTORY_KEY)
+  if (!raw) return []
   try {
-    const raw = localStorage.getItem(TRAJECTORY_KEY)
-    if (!raw) return []
     return JSON.parse(raw) as TrajectoryLog[]
   } catch {
     return []
@@ -47,21 +76,16 @@ export function loadTrajectoryLogs(): TrajectoryLog[] {
 
 /** Append a step to the active (most recent) trajectory log. */
 export function appendTrajectoryStep(step: Omit<TrajectoryStep, "id" | "ts">): void {
-  if (typeof window === "undefined") return
-  try {
-    const logs = loadTrajectoryLogs()
-    const active = logs[logs.length - 1]
-    if (!active) return
-    const next: TrajectoryStep = {
-      id: `step-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      ts: Date.now(),
-      ...step,
-    }
-    active.steps.push(next)
-    localStorage.setItem(TRAJECTORY_KEY, JSON.stringify(logs))
-  } catch {
-    // best-effort; never block the agent on logging errors
+  const logs = loadTrajectoryLogs()
+  const active = logs[logs.length - 1]
+  if (!active) return
+  const next: TrajectoryStep = {
+    id: `step-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    ts: Date.now(),
+    ...step,
   }
+  active.steps.push(next)
+  persistLogs(logs)
 }
 
 /** Start a new trajectory log for a run. */
@@ -72,21 +96,16 @@ export function startTrajectoryRun(
   modelName: string,
   modelTier: "compact-8b" | "capable",
 ): void {
-  if (typeof window === "undefined") return
-  try {
-    const logs = loadTrajectoryLogs()
-    const next: TrajectoryLog = {
-      runId,
-      workspaceRoot,
-      userPrompt,
-      startedAt: Date.now(),
-      steps: [],
-    }
-    logs.push(next)
-    localStorage.setItem(TRAJECTORY_KEY, JSON.stringify(logs))
-  } catch {
-    // ignore
+  const logs = loadTrajectoryLogs()
+  const next: TrajectoryLog = {
+    runId,
+    workspaceRoot,
+    userPrompt,
+    startedAt: Date.now(),
+    steps: [],
   }
+  logs.push(next)
+  persistLogs(logs)
 }
 
 /** Finalize the active trajectory log with a verdict. */
@@ -94,17 +113,12 @@ export function finalizeTrajectoryRun(
   runId: string,
   verdict: "passed" | "failed" | "blocked",
 ): void {
-  if (typeof window === "undefined") return
-  try {
-    const logs = loadTrajectoryLogs()
-    const active = logs[logs.length - 1]
-    if (!active || active.runId !== runId) return
-    active.endedAt = Date.now()
-    active.finalVerdict = verdict
-    localStorage.setItem(TRAJECTORY_KEY, JSON.stringify(logs))
-  } catch {
-    // ignore
-  }
+  const logs = loadTrajectoryLogs()
+  const active = logs[logs.length - 1]
+  if (!active || active.runId !== runId) return
+  active.endedAt = Date.now()
+  active.finalVerdict = verdict
+  persistLogs(logs)
 }
 
 /** Token estimate helpers for logging. */

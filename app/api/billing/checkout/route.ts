@@ -7,6 +7,16 @@ const PRICE_BY_TIER = {
 
 const PRO_MONTHLY_UNIT_AMOUNT_CENTS = Number(process.env.STRIPE_PRO_MONTHLY_AMOUNT_CENTS || "2000")
 
+/**
+ * Resolves the workspace path we return to after Checkout. Defaults to the
+ * desktop workspace (`/mac-test`), which is where the app mounts the billing
+ * surface; `NEXT_PUBLIC_STRIPE_RETURN_PATH` can override it per environment.
+ */
+function checkoutReturnPath(): string {
+  const configured = process.env.NEXT_PUBLIC_STRIPE_RETURN_PATH || "/mac-test"
+  return configured.startsWith("/") ? configured : `/${configured}`
+}
+
 export async function POST(request: Request) {
   // Local development already holds the highest tier: never open Stripe Checkout.
   const entitlement = resolveRequestEntitlement(request)
@@ -33,13 +43,23 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "STRIPE_PRO_MONTHLY_AMOUNT_CENTS must be a positive integer." }, { status: 500 })
   }
 
-  const appUrl = process.env.NEXT_PUBLIC_APP_URL || "https://turaen.com"
+  // Prefer an explicit app URL; otherwise derive it from the request origin so
+  // return links never point at the wrong host (e.g. a preview deployment).
+  const appUrl = (process.env.NEXT_PUBLIC_APP_URL || new URL(request.url).origin || "https://turaen.com").replace(/\/$/, "")
+  const returnPath = checkoutReturnPath()
   const form = new URLSearchParams({
     mode: "subscription",
     "line_items[0][quantity]": "1",
-    success_url: `${appUrl}/mac-test?upgrade=success&session_id={CHECKOUT_SESSION_ID}`,
-    cancel_url: `${appUrl}/mac-test?upgrade=cancelled`,
+    // The success/cancel URLs carry both the legacy `upgrade` flag and the
+    // explicit `checkout` flag so every client surface can resolve the return
+    // state. `{CHECKOUT_SESSION_ID}` is resolved server-side by Stripe.
+    success_url: `${appUrl}${returnPath}?checkout=success&upgrade=success&session_id={CHECKOUT_SESSION_ID}`,
+    cancel_url: `${appUrl}${returnPath}?checkout=canceled&upgrade=cancelled`,
     allow_promotion_codes: "true",
+    // Surface Link (Stripe's saved payment method) so returning customers check
+    // out in one tap when available.
+    "payment_method_types[0]": "card",
+    "payment_method_types[1]": "link",
   })
   if (price) {
     form.set("line_items[0][price]", price)
@@ -50,15 +70,21 @@ export async function POST(request: Request) {
     form.set("line_items[0][price_data][product_data][name]", "Turaen Pro")
   }
 
-  const response = await fetch("https://api.stripe.com/v1/checkout/sessions", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${secretKey}`,
-      "Content-Type": "application/x-www-form-urlencoded",
-    },
-    body: form,
-    cache: "no-store",
-  })
+  let response: Response
+  try {
+    response = await fetch("https://api.stripe.com/v1/checkout/sessions", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${secretKey}`,
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: form,
+      cache: "no-store",
+    })
+  } catch (error) {
+    console.error("[billing/checkout] Stripe request failed:", error instanceof Error ? error.message : error)
+    return NextResponse.json({ error: "Could not reach Stripe. Check your network and try again." }, { status: 502 })
+  }
   const payload = await response.json().catch(() => ({}))
   if (!response.ok || !payload.url) return NextResponse.json({ error: payload.error?.message || "Stripe could not create a Checkout Session." }, { status: 502 })
   return NextResponse.json({ url: payload.url, sessionId: payload.id, tier })

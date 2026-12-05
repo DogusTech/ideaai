@@ -6,41 +6,43 @@
    ============================================================ */
 
 /* ---------- Turaen Sans (brand UI/display font) ----------
-   Bundled in the repo under public/fonts/OpenType-TT/. The active source is
-   TuraenSansRegular/Variable-TT/TuraenSans.ttf: the face's clean original
-   TrueType outlines, whose glyphs live in the `glyf` table, so every engine we
-   target -- Chromium/Electron, Safari and Firefox -- reads it directly without
-   SVG-in-OpenType support. The superseded per-weight builds (the root-level
-   Unnamed-Regular.ttf / Unnamed-Regular-SVG.ttf and the
-   TuraenSansRegular/OpenType-TT + OpenType-PS variants) are left on disk but
+   Bundled in the repo under public/fonts/TuraenSans/Web-TT/. The active source
+   is the exported web build: TuraenSans.woff2 (primary) with TuraenSans.woff
+   (fallback). Every engine we target -- Chromium/Electron, Safari and Firefox
+   -- reads these standard web formats directly without SVG-in-OpenType support.
+   The superseded builds (the root-level OpenType-TT/TuraenSans..ttf,
+   Unnamed-Regular.ttf / Unnamed-Regular-SVG.ttf, and the
+   TuraenSansRegular/{Variable-TT,Web-TT,Web-PS} variants) are left on disk but
    are no longer referenced.
 
-   Coverage is intentionally narrow. Verified TrueType table audit of
-   Variable-TT/TuraenSans.ttf:
+   Coverage is intentionally narrow. The exported face only carries the Latin
+   subset:
      * 65 codepoints: space, digits 0-9, and A-Z / a-z.
-     * No `fvar` table, i.e. it is a single static weight despite living under
-       the "Variable-TT" folder; the old `truetype-variations` hint and the
-       weight range previously declared below were a false superset that made
-       the UA attempt weight interpolation it could not perform.
+     * No `fvar` table, i.e. it is a single static weight; the old
+       `truetype-variations` hint and the weight range previously declared below
+       were a false superset that made the UA attempt weight interpolation it
+       could not perform.
      * It has NO punctuation, NO accents, and NO Turkish characters.
    The face is valid but narrow: it MUST always be used as the sole family, so
    'Turaen Sans' is the only font family declared anywhere in the app.
    `font-weight: 400` declares the SINGLE static weight this file actually
    carries; the earlier `400 500` (and before that `100 900`) advertised a
    variable range the face does not have, so the UA tried to interpolate
-   weights it could not produce. Declaring the real single weight plus the
-   plain `format('truetype')` keyword keeps every run on the same face at the
-   same weight. `font-synthesis-weight: none` stops any faked bolder stroke for
-   heavier requests, and `font-display: swap` avoids invisible text (FOIT)
-   while the file loads. The `?v=10` query busts the stale glyph cache from the
-   earlier experimental builds so the restored clean outlines are picked up. */
+   weights it could not produce. Declaring the real single weight keeps every
+   run on the same face at the same weight. `font-synthesis-weight: none`
+   stops any faked bolder stroke for heavier requests, and `font-display: swap`
+   avoids invisible text (FOIT) while the file loads. The woff2 is listed first
+   so modern engines fetch the smallest file, with woff as the ordered
+   fallback. */
 @font-face {
   font-family: 'Turaen Sans';
   font-style: normal;
   font-weight: 400;
   font-synthesis-weight: none;
   font-display: swap;
-  src: url('/fonts/OpenType-TT/TuraenSansRegular/Variable-TT/TuraenSans.ttf?v=10') format('truetype');
+  src:
+    url('/fonts/TuraenSans/Web-TT/TuraenSans.woff2') format('woff2'),
+    url('/fonts/TuraenSans/Web-TT/TuraenSans.woff') format('woff');
 }
 
 /* ---------- Turaen interface tokens (Light) ---------- */
@@ -74,6 +76,22 @@
   --turaen-danger-border: #f0c9c9;
   --turaen-danger-ink: #a12626;
   --turaen-danger-muted: #8a5a5a;
+  /* Sidebar surface tokens (light). Kept separate from the frame so the
+     titlebar can stay #fafafa while the sidebar matches it cleanly. */
+  --turaen-frame: #fafafa;
+  --turaen-sidebar: #fafafa;
+  --turaen-sidebar-hover: rgba(0, 0, 0, 0.05);
+  --turaen-sidebar-active: rgba(0, 0, 0, 0.06);
+  --turaen-sidebar-card: #f8f9fa;
+  --turaen-sidebar-card-border: rgba(0, 0, 0, 0.07);
+  /* Darker, higher-contrast sidebar typography (light). Primary labels,
+     project names, and session titles read at #18181b; secondary/muted copy
+     (section headers, timestamps, captions) reads at #4b5563 instead of a
+     faint washed-out gray. */
+  --turaen-sidebar-ink: #18181b;
+  --turaen-sidebar-ink-strong: #1f2328;
+  --turaen-sidebar-ink-muted: #4b5563;
+  --turaen-sidebar-ink-subtle: #525a65;
 }
 
 /* ---------- Turaen interface tokens (Dark) ---------- */
@@ -98,6 +116,21 @@
   --turaen-danger-border: #5c2a2e;
   --turaen-danger-ink: #fca5a5;
   --turaen-danger-muted: #d19a9a;
+  /* The sidebar/titlebar frame. Previously only set for light mode, so the
+     `.ideaai-sidebar` rule fell back to #fafafa in dark mode and produced a
+     white sidebar with unreadable light text. */
+  --turaen-frame: #111113;
+  --turaen-sidebar: #111113;
+  --turaen-sidebar-hover: rgba(255, 255, 255, 0.06);
+  --turaen-sidebar-active: rgba(255, 255, 255, 0.09);
+  --turaen-sidebar-card: #161618;
+  --turaen-sidebar-card-border: rgba(255, 255, 255, 0.08);
+  /* High-contrast sidebar typography (dark). Primary labels stay crisp at
+     #f4f4f5; secondary/muted copy clears the AA threshold at #a1a1aa. */
+  --turaen-sidebar-ink: #f4f4f5;
+  --turaen-sidebar-ink-strong: #fafafa;
+  --turaen-sidebar-ink-muted: #a1a1aa;
+  --turaen-sidebar-ink-subtle: #a1a1aa;
 }
 
 /* ---------- Turaen interface scope ---------- */
@@ -167,9 +200,52 @@
 
 .turaen-interface .ideaai-sidebar,
 .turaen-shell .ideaai-sidebar {
-  background-color: var(--turaen-frame, #fafafa);
-  color: var(--turaen-ink);
+  background-color: var(--turaen-sidebar, #fafafa);
+  color: var(--turaen-sidebar-ink);
   border-color: transparent;
+}
+
+/* ---------- Sidebar surfaces (theme-aware) ----------
+   These helper classes keep the sidebar readable in BOTH themes without
+   per-element `dark:` guessing. They are driven by the tokens above. */
+.turaen-sidebar-row {
+  color: var(--turaen-sidebar-ink-muted);
+  transition: background-color 140ms ease, color 140ms ease;
+}
+.turaen-sidebar-row:hover { background-color: var(--turaen-sidebar-hover); color: var(--turaen-sidebar-ink-strong); }
+.turaen-sidebar-row[data-active="true"] {
+  background-color: var(--turaen-sidebar-active);
+  color: var(--turaen-sidebar-ink-strong);
+}
+.turaen-sidebar-title { color: var(--turaen-sidebar-ink-strong); }
+.turaen-sidebar-section { color: var(--turaen-sidebar-ink-subtle); }
+.turaen-sidebar-badge {
+  border: 1px solid var(--turaen-hairline-subtle);
+  background-color: var(--turaen-sidebar-active);
+  color: var(--turaen-sidebar-ink-muted);
+}
+.turaen-sidebar-card {
+  background-color: var(--turaen-sidebar-card);
+  border: 1px solid var(--turaen-sidebar-card-border);
+  color: var(--turaen-sidebar-ink);
+}
+.turaen-sidebar-divider { border-color: var(--turaen-hairline-subtle); }
+.turaen-sidebar-hairline { border-color: transparent; }
+
+/* Higher-contrast sidebar text for rows rendered with literal utility colors
+   (project names, session titles, timestamps). These map the faint light grays
+   to the darker sidebar ink tokens and keep both themes effortlessly legible. */
+.turaen-interface .ideaai-sidebar .turaen-sidebar-row,
+.turaen-interface .ideaai-sidebar .turaen-sidebar-row * {
+  color: var(--turaen-sidebar-ink-muted);
+}
+.turaen-interface .ideaai-sidebar .turaen-sidebar-row .turaen-sidebar-title,
+.turaen-interface .ideaai-sidebar .turaen-sidebar-row .font-medium {
+  color: var(--turaen-sidebar-ink-strong);
+}
+.turaen-interface .ideaai-sidebar .turaen-sidebar-row:hover,
+.turaen-interface .ideaai-sidebar .turaen-sidebar-row:hover * {
+  color: var(--turaen-sidebar-ink-strong);
 }
 
 /* Unified #FAFAFA frame: the sidebar and the titlebar share one flat surface
@@ -193,6 +269,17 @@
 .turaen-shell main.ideaai-canvas {
   background-color: var(--turaen-canvas);
   border-top-left-radius: 14px;
+}
+
+/* ---------- Architectural hairlines ----------
+   A crisp 1px grid frames the workspace: a vertical divider on the sidebar's
+   right edge, a horizontal divider under the top navbar, and a vertical divider
+   on the inspector's left edge — all drawn from one token so the structure
+   reads identically in light and dark. */
+.turaen-interface .turaen-titlebar-divider {
+  width: 1px;
+  align-self: stretch;
+  background-color: var(--turaen-hairline);
 }
 
 .turaen-interface .turaen-prompt-header {
@@ -327,6 +414,53 @@
   backdrop-filter: none;
   animation: turaenOverlayIn 160ms ease both;
 }
+
+/* Command palette (⌘K / Ctrl K): sleeker, compact, zero-blur. */
+.turaen-command-palette {
+  background-color: var(--turaen-surface);
+  border: 1px solid var(--turaen-hairline);
+  box-shadow: 0 24px 60px -12px rgba(15, 23, 42, 0.28);
+  color: var(--turaen-ink);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+.dark .turaen-command-palette, [data-ideaai-theme="dark"] .turaen-command-palette {
+  box-shadow: 0 28px 70px -16px rgba(0, 0, 0, 0.7);
+}
+.turaen-command-row {
+  color: var(--turaen-ink);
+  transition: background-color 130ms ease;
+}
+.turaen-command-row:hover { background-color: var(--turaen-hover); }
+.turaen-command-row:focus-visible {
+  outline: 2px solid var(--turaen-ink-muted);
+  outline-offset: -2px;
+}
+.turaen-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  padding: 1px 5px;
+  border: 1px solid var(--turaen-hairline-subtle);
+  border-radius: 5px;
+  background-color: var(--turaen-surface-muted);
+  color: var(--turaen-ink-subtle);
+  font-family: var(--font-ui-turaen);
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+/* Theme-aware titlebar control hover (globals.css hardcoded #f0f0f0). */
+.turaen-interface .titlebar-control:hover,
+.turaen-shell .titlebar-control:hover {
+  background-color: var(--turaen-hover);
+  color: var(--turaen-ink);
+}
+.turaen-interface .titlebar-control:focus-visible {
+  outline: 2px solid var(--turaen-ink-muted);
+  outline-offset: 2px;
+}
 .turaen-settings-dialog {
   background-color: var(--turaen-surface);
   border: 1px solid var(--turaen-hairline);
@@ -358,8 +492,11 @@
 .turaen-layout-card {
   background-color: var(--turaen-surface);
   border: 1px solid var(--turaen-hairline);
-  border-radius: 12px;
-  transition: border-color 140ms ease, background-color 140ms ease;
+  border-radius: 10px;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+}
+.turaen-layout-card:hover {
+  border-color: var(--turaen-ink-subtle);
 }
 .turaen-layout-card[data-selected="true"] {
   border-color: var(--turaen-action);
@@ -381,10 +518,17 @@
   background-color: #d1d5db;
   transition: background-color 160ms ease;
   cursor: pointer;
-  border: none;
+  border: 1px solid transparent;
+  flex: 0 0 auto;
 }
-.dark .turaen-toggle-pill, [data-ideaai-theme="dark"] .turaen-toggle-pill { background-color: #3a3f47; }
-.turaen-toggle-pill[data-on="true"] { background-color: var(--turaen-action); }
+/* OFF state (light): a clear muted track with a hairline border so it reads as
+   an interactive control rather than a flat grey blob. */
+.turaen-toggle-pill[data-on="false"] { background-color: #e5e7eb; border-color: #d1d5db; }
+/* OFF state (dark): a distinct, muted dark surface with a visible border. */
+.dark .turaen-toggle-pill[data-on="false"],
+[data-ideaai-theme="dark"] .turaen-toggle-pill[data-on="false"] { background-color: #33373f; border-color: #4a4f58; }
+/* ON state: a solid, high-contrast action track in both themes. */
+.turaen-toggle-pill[data-on="true"] { background-color: var(--turaen-action); border-color: var(--turaen-action); }
 .turaen-toggle-pill > span {
   position: absolute;
   top: 2px;
@@ -394,9 +538,30 @@
   border-radius: 999px;
   background-color: #ffffff;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.2);
-  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), background-color 160ms ease;
 }
 .turaen-toggle-pill[data-on="true"] > span { transform: translateX(16px); }
+/* Dark mode ON: the track turns light (#f4f5f7) and the thumb turns a crisp
+   near-black (#121417) so the enabled state is unmistakable — never a
+   white-on-white thumb with an invisible tick. */
+.dark .turaen-toggle-pill[data-on="true"],
+[data-ideaai-theme="dark"] .turaen-toggle-pill[data-on="true"] { background-color: #f4f5f7; border-color: #f4f5f7; }
+.dark .turaen-toggle-pill[data-on="true"] > span,
+[data-ideaai-theme="dark"] .turaen-toggle-pill[data-on="true"] > span { background-color: #121417; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.5); }
+/* Visible checkmark inside the ON thumb so the state is clear at a glance. */
+.turaen-toggle-pill[data-on="true"] > span::after {
+  content: "";
+  position: absolute;
+  top: 5px;
+  left: 6px;
+  width: 4px;
+  height: 7px;
+  border: solid var(--turaen-action-ink);
+  border-width: 0 1.6px 1.6px 0;
+  transform: rotate(45deg);
+}
+.dark .turaen-toggle-pill[data-on="true"] > span::after,
+[data-ideaai-theme="dark"] .turaen-toggle-pill[data-on="true"] > span::after { border-color: #f4f5f7; }
 
 /* Thinking-depth selector */
 .turaen-depth-chip {
@@ -543,3 +708,105 @@
   border-color: var(--turaen-hairline) !important;
 }
 .turaen-interface .prose > :last-child { margin-bottom: 0; }
+
+/* ============================================================
+   Frameless titlebar drag regions (Task 5)
+   With `frame: false`, the renderer's titlebar must declare a draggable
+   region so the frameless window can still be moved by its header. Every
+   interactive control inside opts out with `no-drag`.
+   ============================================================ */
+.desktop-titlebar {
+  -webkit-app-region: drag;
+}
+.desktop-titlebar button,
+.desktop-titlebar a,
+.desktop-titlebar input,
+.desktop-titlebar .desktop-command-pill,
+.desktop-titlebar .titlebar-window-controls {
+  -webkit-app-region: no-drag;
+}
+.titlebar-window-control {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 26px;
+  border-radius: 6px;
+  color: var(--turaen-ink-muted);
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.titlebar-window-control:hover {
+  background-color: var(--turaen-hover);
+  color: var(--turaen-ink);
+}
+.titlebar-window-control--close:hover {
+  background-color: #e5484d;
+  color: #ffffff;
+}
+
+/* ============================================================
+   Edge-to-edge desktop shell (Task 5)
+   The workspace fills the window frame with zero orphaned gaps at the top,
+   left, right, and bottom, so it reads as a complete native desktop product
+   rather than a card floating over empty space.
+   ============================================================ */
+.turaen-shell.turaen-shell--edge {
+  padding: 0;
+  margin: 0;
+  border-radius: 0;
+}
+.turaen-shell--edge .ideaai-workspace-frame {
+  height: 100%;
+  border-radius: 0;
+  border: 0;
+}
+.turaen-shell--edge .ideaai-sidebar {
+  border-radius: 0;
+}
+/* Keep the main canvas flush in edge mode, but restore the top-left radius
+   while the left sidebar is open so the workspace reads as a raised canvas
+   framed by the sidebar's right hairline (reference layout). */
+.turaen-shell--edge main.ideaai-canvas {
+  border-top-left-radius: 0;
+}
+.turaen-shell--edge .ideaai-workspace-frame:has(.ideaai-sidebar) main.ideaai-canvas {
+  border-top-left-radius: 14px;
+}
+
+/* ============================================================
+   Comfort typography scale (Task 6)
+   A slightly larger, more readable base so body text, chat messages,
+   labels, inputs, and cards read effortlessly without losing hierarchy.
+   Scoped to the workspace interface so landing/marketing pages keep
+   their existing type scale.
+   ============================================================ */
+.turaen-interface {
+  font-size: 15px;
+}
+.turaen-interface .ideaai-message-content {
+  font-size: 0.9375rem; /* 15px */
+  line-height: 1.72;
+}
+.turaen-interface .prose {
+  font-size: 0.9375rem;
+  line-height: 1.74;
+}
+.turaen-interface .prose p,
+.turaen-interface .prose li {
+  line-height: 1.74;
+}
+/* Composer input reads at a comfortable size. */
+.turaen-interface .turaen-composer-card textarea {
+  font-size: 0.9375rem;
+  line-height: 1.65;
+}
+/* Sidebar session/project rows get a touch more air. */
+.turaen-interface .ideaai-sidebar .turaen-sidebar-row {
+  font-size: 0.8125rem;
+}
+/* Welcome quick-start cards. */
+.turaen-interface .turaen-welcome-card {
+  cursor: pointer;
+}
+.turaen-interface .turaen-welcome-card:hover {
+  background-color: var(--turaen-hover);
+}

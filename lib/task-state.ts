@@ -6,6 +6,8 @@
  * side) — the Electron main process can mirror this to disk if needed.
  */
 
+import { readStorage, removeStorage, writeStorage } from "./storage-keys"
+
 export type TaskStatus = "pending" | "in_progress" | "completed" | "blocked" | "failed"
 
 export interface TaskStep {
@@ -36,14 +38,13 @@ export interface TaskCheckpoint {
   updatedAt: number
 }
 
-const TASK_STATE_KEY = "ideaai_task_state"
+const TASK_STATE_KEY = "turaen_task_state"
 
 /** Load the current task checkpoint from localStorage. */
 export function loadTaskCheckpoint(): TaskCheckpoint | null {
-  if (typeof window === "undefined") return null
+  const raw = readStorage(TASK_STATE_KEY)
+  if (!raw) return null
   try {
-    const raw = localStorage.getItem(TASK_STATE_KEY)
-    if (!raw) return null
     return JSON.parse(raw) as TaskCheckpoint
   } catch {
     return null
@@ -52,23 +53,15 @@ export function loadTaskCheckpoint(): TaskCheckpoint | null {
 
 /** Save a task checkpoint to localStorage. */
 export function saveTaskCheckpoint(checkpoint: TaskCheckpoint): void {
-  if (typeof window === "undefined") return
-  try {
-    const next = { ...checkpoint, updatedAt: Date.now() }
-    localStorage.setItem(TASK_STATE_KEY, JSON.stringify(next))
-  } catch {
-    // best-effort persistence; never block the agent on storage errors
-  }
+  const next = { ...checkpoint, updatedAt: Date.now() }
+  // Best-effort persistence; `writeStorage` never throws on quota/security errors
+  // so a large checkpoint can never freeze the agent loop.
+  writeStorage(TASK_STATE_KEY, JSON.stringify(next))
 }
 
 /** Clear the current task checkpoint. */
 export function clearTaskCheckpoint(): void {
-  if (typeof window === "undefined") return
-  try {
-    localStorage.removeItem(TASK_STATE_KEY)
-  } catch {
-    // ignore
-  }
+  removeStorage(TASK_STATE_KEY)
 }
 
 /** Create a new task checkpoint. */

@@ -1,6 +1,6 @@
 "use client"
 
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import {
   GoogleAuthProvider,
   signInWithEmailAndPassword,
@@ -11,7 +11,8 @@ import {
 } from "firebase/auth"
 import { auth } from "@/lib/firebase"
 import { TuraenLogo } from "@/components/brand/turaen-logo"
-import { Loader2 } from "lucide-react"
+import { Loader2, ExternalLink } from "lucide-react"
+import { desktopAuthUrl, isRunningInDesktopApp, openExternalBrowser } from "@/lib/external-browser"
 
 type GateMode = "landing" | "login" | "signup"
 
@@ -22,13 +23,22 @@ type GateMode = "landing" | "login" | "signup"
  * "continue as guest" escape hatch so the auth state can be toggled/tested
  * without leaving the app.
  *
- * Uses the shared Turaen theme tokens so it renders cleanly in light and dark
- * mode with no `dark:` utility classes.
+ * Desktop behaviour: when running inside the Turaen Electron app, `Log In` and
+ * `Sign Up` hand off to the Turaen web auth page in the user's preferred
+ * external browser (Microsoft Edge by default) with `?desktop_auth=1`, rather
+ * than trapping the user inside the Electron frame. The web page then returns
+ * to the app through the `turaen://auth-callback` deep link. On the plain web,
+ * the inline email/Google flow is used instead.
+ *
+ * Theming: every surface, border, input and button resolves through the shared
+ * Turaen theme tokens (`--turaen-*`), so Light and Dark Mode both render
+ * cleanly via the `.dark` / `[data-ideaai-theme="dark"]` remaps in inter.css.
  */
 export function GetStartedGate({
   onAuthenticated,
   onContinueAsGuest,
   reason,
+  onViewPlans,
 }: {
   /** Called once a real (non-anonymous) user is signed in. */
   onAuthenticated: (user: User) => void
@@ -36,14 +46,33 @@ export function GetStartedGate({
   onContinueAsGuest: () => void
   /** Optional context for *why* the gate opened (e.g. "pay an invoice"). */
   reason?: string | null
+  /** Optional handler to inspect plans (opens billing / upgrade surface). */
+  onViewPlans?: () => void
 }) {
   const [mode, setMode] = useState<GateMode>("landing")
   const [email, setEmail] = useState("")
   const [password, setPassword] = useState("")
   const [busy, setBusy] = useState<"google" | "email" | null>(null)
   const [error, setError] = useState("")
+  /** True when the gate is rendered inside the Electron desktop app. */
+  const [inDesktop, setInDesktop] = useState(false)
 
   const isSignup = mode === "signup"
+
+  // Resolve the desktop flag after mount so SSR and the first client paint agree.
+  useEffect(() => {
+    setInDesktop(isRunningInDesktopApp())
+  }, [])
+
+  /** Opens the Turaen web auth page in the user's preferred external browser. */
+  const openDesktopAuth = async (next: "login" | "signup") => {
+    setError("")
+    try {
+      await openExternalBrowser(desktopAuthUrl(next))
+    } catch {
+      setError("Could not open your browser. Set a preferred browser in Settings and try again.")
+    }
+  }
 
   const handleGoogle = async () => {
     setBusy("google"); setError("")
@@ -98,17 +127,31 @@ export function GetStartedGate({
           <div className="flex w-full flex-col gap-2.5 pt-1">
             <button
               type="button"
-              onClick={() => { setMode("signup"); setError("") }}
-              className="turaen-action-pill inline-flex h-11 w-full items-center justify-center gap-2 rounded-2xl text-sm font-medium transition-transform active:scale-[0.99]"
+              onClick={() => { if (inDesktop) { void openDesktopAuth("signup"); return } setMode("signup"); setError("") }}
+              className="turaen-action-pill inline-flex h-12 w-full items-center justify-center gap-2 rounded-2xl text-[15px] font-semibold transition-transform active:scale-[0.99]"
             >
               Sign Up
+              {inDesktop ? <ExternalLink size={15} aria-hidden="true" /> : null}
             </button>
             <button
               type="button"
-              onClick={() => { setMode("login"); setError("") }}
-              className="turaen-gate-secondary inline-flex h-11 w-full items-center justify-center gap-2 rounded-2xl text-sm font-medium"
+              onClick={() => { if (inDesktop) { void openDesktopAuth("login"); return } setMode("login"); setError("") }}
+              className="turaen-gate-secondary inline-flex h-12 w-full items-center justify-center gap-2 rounded-2xl text-[15px] font-semibold"
             >
               Log In
+              {inDesktop ? <ExternalLink size={15} aria-hidden="true" /> : null}
+            </button>
+            {inDesktop && (
+              <p className="pt-0.5 text-[11px] leading-4 text-[var(--turaen-ink-subtle)]">
+                Your browser opens the Turaen sign-in page, then returns you here automatically.
+              </p>
+            )}
+            <button
+              type="button"
+              onClick={() => { onViewPlans?.(); onContinueAsGuest() }}
+              className="turaen-hover-pill mt-0.5 inline-flex h-10 w-full items-center justify-center gap-2 rounded-2xl border border-[var(--turaen-hairline-subtle)] text-[13px] font-medium text-[var(--turaen-ink-muted)]"
+            >
+              See plans &amp; pricing
             </button>
             <button
               type="button"
@@ -117,6 +160,7 @@ export function GetStartedGate({
             >
               Continue without signing in
             </button>
+            {error && <p role="alert" className="text-xs text-[var(--turaen-danger-ink)]">{error}</p>}
           </div>
         ) : (
           <EmailGateForm

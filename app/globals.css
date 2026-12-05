@@ -9,9 +9,9 @@
   --font-display: 'Turaen Sans';
   /* Legacy alias for the Tailwind `font-unnamed` utility. The sole custom face
      ('Turaen Sans') loads from
-     /fonts/OpenType-TT/TuraenSansRegular/Variable-TT/TuraenSans.ttf. Its
-     @font-face declares `font-weight: 400` (the face's single static weight) +
-     `font-synthesis-weight: none` so the browser never fake-bolds a weight the
+     /fonts/TuraenSans/Web-TT/TuraenSans.woff2 (with TuraenSans.woff fallback).
+     Its @font-face declares `font-weight: 400` (the face's single static weight)
+     + `font-synthesis-weight: none` so the browser never fake-bolds a weight the
      static face does not carry. */
   --font-unnamed: 'Turaen Sans';
   /* Tailwind v4 preflight resolves `html` via --default-font-family and
@@ -338,7 +338,6 @@
   user-select: none;
   background: var(--titlebar-bg, #fafafa);
   color: var(--titlebar-fg, #6b7280);
-  border-bottom: 0 !important;
 }
 .desktop-titlebar button,
 .desktop-titlebar .window-control {
@@ -380,9 +379,13 @@
 }
 
 .dark, :root[data-ideaai-theme="dark"] {
-  --titlebar-bg: #fafafa;
-  --titlebar-fg: #6b7280;
-  --titlebar-border: transparent;
+  /* Dark frame: the sidebar + titlebar share a single #111113 surface with no
+     seam, while the darker workspace canvas sits on top. Previously this block
+     kept the light #fafafa value, so the dark sidebar rendered as a white bar
+     with unreadable light text. */
+  --titlebar-bg: #111113;
+  --titlebar-fg: #9ca3af;
+  --titlebar-border: rgba(255, 255, 255, 0.08);
 }
 [data-research-lab] { font-size: calc(1em * var(--ideaai-font-scale, 1)); }
 
@@ -409,6 +412,20 @@
 }
 .ideaai-thinking-anim {
   animation: ideaai-think 1.5s infinite ease-in-out;
+}
+
+/* Splash screen: a calm breathing/opacity pulse on the arch mark + wordmark.
+   Kept subtle (never a harsh pulse) and fully disabled for users who prefer
+   reduced motion. */
+@keyframes turaen-splash-breathe {
+  0%, 100% { opacity: 1; transform: translateY(0) scale(1); }
+  50% { opacity: 0.82; transform: translateY(-2px) scale(0.985); }
+}
+.turaen-splash-breathe {
+  animation: turaen-splash-breathe 2.4s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .turaen-splash-breathe { animation: none; }
 }
 
 /* ==========================================================================

@@ -107,6 +107,33 @@ export function resolveGpuConfig(
   }
 }
 
+/** The chat-completions path the self-hosted GPU container actually serves. */
+export const GPU_CHAT_ROUTE_PATH = "/v1/chat/completions" as const
+
+/**
+ * Normalizes the configured GPU endpoint into the exact chat-completions URL.
+ *
+ * `MODAL_GPU_ENDPOINT_URL` may be configured as any of:
+ *   - a bare app root:  `https://<ws>--app.modal.run`
+ *   - the app root with a trailing slash: `https://<ws>--app.modal.run/`
+ *   - the full route:   `https://<ws>--app.modal.run/v1/chat/completions`
+ *   - a deployment sub-path: `https://<ws>--app.modal.run/api/v1/chat/completions`
+ *
+ * Every form must resolve to a single, non-duplicated `/v1/chat/completions`
+ * URL. A duplicated path (e.g. `.../v1/chat/completions/v1/chat/completions`)
+ * is what produces the Modal `HTTP 404 {"detail":"Not Found"}` seen in the UI.
+ * Returns `""` when the endpoint is not configured.
+ */
+export function resolveGpuChatEndpoint(endpoint: string): string {
+  const base = String(endpoint ?? "").trim().replace(/\/+$/, "")
+  if (!base) return ""
+  // Already a full chat-completions path (optionally with a deployment prefix
+  // such as `/api`): keep it verbatim instead of appending a second copy.
+  if (/\/v1\/chat\/completions$/i.test(base)) return base
+  return `${base}${GPU_CHAT_ROUTE_PATH}`
+}
+
+
 /**
  * Resolves the self-hosted GPU endpoint URL, or `""` when it is not configured.
  * Kept for backwards-compatible call sites; prefer `resolveGpuConfig` when the

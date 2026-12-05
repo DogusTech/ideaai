@@ -67,10 +67,10 @@ export class AgentBridge {
     return await ipcRenderer.invoke('read-file', filePath);
   }
 
-  static async readFileInWorkspace(rootPath: string, filePath: string): Promise<AgentBridgeResponse<string>> {
+  static async readFileInWorkspace(rootPath: string, filePath: string, options?: { startLine?: number; endLine?: number }): Promise<AgentBridgeResponse<string>> {
     const ipcRenderer = this.getIpcRenderer();
     if (!ipcRenderer) return { success: false, error: 'Not running in Electron' };
-    return await ipcRenderer.invoke('read-file-in-workspace', rootPath, filePath);
+    return await ipcRenderer.invoke('read-file-in-workspace', rootPath, filePath, options || {});
   }
 
   static async askLocalAI(messages: AgentMessage[], options?: { fastPath?: boolean; structured?: boolean }): Promise<AgentBridgeResponse<string>> {

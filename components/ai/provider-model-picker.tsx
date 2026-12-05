@@ -41,8 +41,40 @@ export function ProviderModelPicker({
 }) {
   const [open, setOpen] = useState(false)
   const [flyoutFor, setFlyoutFor] = useState<string | null>(null)
+  /** Flyout side flips to the left when there is no room on the right. */
+  const [flyoutSide, setFlyoutSide] = useState<"right" | "left">("right")
   const rootRef = useRef<HTMLDivElement>(null)
+  const popoverRef = useRef<HTMLDivElement>(null)
   const selected = choices.find((choice) => choice.value === value) || choices[0]
+
+  const POPOVER_WIDTH = 264
+  const FLYOUT_WIDTH = 196
+  const VIEWPORT_MARGIN = 8
+
+  /**
+   * Clamps the popover so it never clips off either edge: it starts flush with
+   * the left of the trigger and is nudged back inside the viewport when the
+   * trigger sits near an edge.
+   */
+  const positionPopover = () => {
+    const root = rootRef.current
+    const popover = popoverRef.current
+    if (!root || !popover || typeof window === "undefined") return
+    const rect = root.getBoundingClientRect()
+    const maxLeft = window.innerWidth - POPOVER_WIDTH - VIEWPORT_MARGIN
+    const desiredLeft = Math.min(rect.left, maxLeft)
+    const left = Math.max(VIEWPORT_MARGIN, desiredLeft)
+    popover.style.left = `${left - rect.left}px`
+    // Keep the flyout on whichever side has room for it.
+    setFlyoutSide(left + POPOVER_WIDTH + FLYOUT_WIDTH + VIEWPORT_MARGIN > window.innerWidth ? "left" : "right")
+  }
+
+  useEffect(() => {
+    if (!open) return
+    positionPopover()
+    window.addEventListener("resize", positionPopover)
+    return () => window.removeEventListener("resize", positionPopover)
+  }, [open])
 
   useEffect(() => {
     const close = (event: PointerEvent) => {
@@ -85,9 +117,9 @@ export function ProviderModelPicker({
         <span className="min-w-0 truncate text-[12px] font-medium text-[#000000] dark:text-[#ffffff]">
           {selected.label}
         </span>
-        {showThinking && (
-          <span className="shrink-0 text-[12px] font-medium text-[#888888] dark:text-[#aaaaaa]">
-            {thinkingDepthInlineLabel(thinkingDepth as ThinkingDepth)}
+        {showThinking && thinkingDepth && thinkingDepth !== "none" && (
+          <span className="shrink-0 rounded-full bg-[#f1f1f1] dark:bg-[#333333] px-1.5 py-[1px] text-[10px] font-medium text-[#555555] dark:text-[#cccccc]">
+            {thinkingDepthInlineLabel(thinkingDepth)}
           </span>
         )}
         <svg
@@ -101,18 +133,20 @@ export function ProviderModelPicker({
         </svg>
       </button>
 
-      {/* Floating Popover Card - Reference 5 */}
+      {/* Floating Popover Card — compact, anchored left of the trigger, clamped to the viewport. */}
       {open && (
         <div
+          ref={popoverRef}
           role="listbox"
-          className="absolute bottom-[calc(100%+8px)] right-0 z-[90] max-h-[380px] w-[320px] overflow-visible rounded-[20px] border border-[#e0e0e0] dark:border-[#333333] bg-[#ffffff] dark:bg-[#181818] p-2 shadow-[0px_4px_20px_rgba(0,0,0,0.08)] dark:shadow-[0px_4px_30px_rgba(0,0,0,0.5)] flex flex-col"
+          style={{ width: `${POPOVER_WIDTH}px` }}
+          className="absolute bottom-[calc(100%+8px)] left-0 z-[90] max-h-[320px] overflow-visible rounded-[16px] border border-[#e0e0e0] dark:border-[#333333] bg-[#ffffff] dark:bg-[#181818] p-1.5 shadow-[0px_4px_20px_rgba(0,0,0,0.08)] dark:shadow-[0px_4px_30px_rgba(0,0,0,0.5)] flex flex-col"
         >
           {/* Section Header */}
-          <div className="px-3 pt-2 pb-1.5 text-[11px] font-medium uppercase tracking-[0.08em] text-[#888888] dark:text-[#888888]">
+          <div className="px-2.5 pt-1.5 pb-1 text-[10px] font-medium uppercase tracking-[0.08em] text-[#888888] dark:text-[#888888]">
             Model
           </div>
 
-          {/* Model Item Rows */}
+          {/* Model Item Rows — compact padding, internal scroll. */}
           <div className="flex-1 overflow-y-auto space-y-0.5">
             {choices.map((choice) => {
               const isSelected = choice.value === value
@@ -139,7 +173,7 @@ export function ProviderModelPicker({
                         setFlyoutFor(null)
                       }
                     }}
-                    className={`flex w-full items-center justify-between gap-2.5 rounded-[12px] px-3 py-2 text-left transition-colors ${
+                    className={`flex w-full items-center justify-between gap-2 rounded-[10px] px-2.5 py-1.5 text-left transition-colors ${
                       isSelected
                         ? "bg-[#f1f1f1] dark:bg-[#262626] text-[#000000] dark:text-[#ffffff]"
                         : isUnavailable
@@ -149,7 +183,7 @@ export function ProviderModelPicker({
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
-                        <span className="truncate text-[13px] font-medium leading-none">
+                        <span className="truncate text-[12.5px] font-medium leading-none">
                           {choice.label}
                         </span>
                         {choice.badge && (
@@ -158,7 +192,7 @@ export function ProviderModelPicker({
                           </span>
                         )}
                       </div>
-                      <span className="mt-0.5 block truncate text-[11px] text-[#888888] dark:text-[#777777]">
+                      <span className="mt-0.5 block truncate text-[10.5px] text-[#888888] dark:text-[#777777]">
                         {choice.detail}
                       </span>
                     </div>
@@ -182,11 +216,16 @@ export function ProviderModelPicker({
                     </div>
                   </button>
 
-                  {/* Thinking effort flyout — cloud models only. */}
+                  {/* Reasoning effort flyout — opens on hover for reasoning (cloud) models. */}
                   {showFlyout && (
-                    <div className="absolute left-[calc(100%+6px)] top-0 z-[95] w-[200px] overflow-hidden rounded-[16px] border border-[#e0e0e0] dark:border-[#333333] bg-[#ffffff] dark:bg-[#181818] p-1.5 shadow-[0px_4px_20px_rgba(0,0,0,0.10)] dark:shadow-[0px_4px_30px_rgba(0,0,0,0.55)]">
-                      <div className="px-2.5 pb-1 pt-1.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-[#888888]">
-                        Thinking effort
+                    <div
+                      style={{ width: `${FLYOUT_WIDTH}px` }}
+                      className={`absolute top-0 z-[95] overflow-hidden rounded-[14px] border border-[#e0e0e0] dark:border-[#333333] bg-[#ffffff] dark:bg-[#181818] p-1.5 shadow-[0px_4px_20px_rgba(0,0,0,0.10)] dark:shadow-[0px_4px_30px_rgba(0,0,0,0.55)] ${
+                        flyoutSide === "right" ? "left-[calc(100%+6px)]" : "right-[calc(100%+6px)]"
+                      }`}
+                    >
+                      <div className="px-2.5 pb-1 pt-1 text-[10px] font-semibold uppercase tracking-[0.08em] text-[#888888]">
+                        Reasoning effort
                       </div>
                       {THINKING_EFFORT_OPTIONS.map((option) => {
                         const active = option.value === thinkingDepth
@@ -199,14 +238,17 @@ export function ProviderModelPicker({
                               onSelectThinkingDepth?.(option.value)
                               setFlyoutFor(null)
                             }}
-                            className={`flex w-full items-center justify-between gap-2 rounded-[10px] px-2.5 py-1.5 text-left text-[12px] transition-colors ${
+                            className={`flex w-full items-start justify-between gap-2 rounded-[10px] px-2.5 py-1.5 text-left transition-colors ${
                               active
-                                ? "bg-[#f1f1f1] dark:bg-[#262626] font-medium text-[#000000] dark:text-[#ffffff]"
+                                ? "bg-[#f1f1f1] dark:bg-[#262626] text-[#000000] dark:text-[#ffffff]"
                                 : "text-[#333333] dark:text-[#e0e0e0] hover:bg-[#f8f8f8] dark:hover:bg-[#222222]"
                             }`}
                           >
-                            <span>{option.label}</span>
-                            {active && <Check size={13} className="shrink-0" />}
+                            <span className="min-w-0">
+                              <span className={`block text-[12px] ${active ? "font-medium" : ""}`}>{option.label}</span>
+                              <span className="mt-0.5 block truncate text-[10px] leading-4 text-[#888888] dark:text-[#777777]">{option.detail}</span>
+                            </span>
+                            {active && <Check size={13} className="mt-0.5 shrink-0" />}
                           </button>
                         )
                       })}
@@ -226,7 +268,7 @@ export function ProviderModelPicker({
                   setOpen(false)
                   onOpenManageModels()
                 }}
-                className="flex w-full items-center justify-between rounded-[12px] px-3 py-2 text-xs font-medium text-[#666666] dark:text-[#999999] hover:bg-[#f5f5f5] dark:hover:bg-[#222222] transition-colors"
+                className="flex w-full items-center justify-between rounded-[10px] px-2.5 py-1.5 text-[11px] font-medium text-[#666666] dark:text-[#999999] hover:bg-[#f5f5f5] dark:hover:bg-[#222222] transition-colors"
               >
                 <span>Manage Local Models / View Usage</span>
                 <span>&gt;</span>

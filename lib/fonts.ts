@@ -1,7 +1,8 @@
 // Turaen Sans is the sole UI/display/mono font for the entire app. It is
 // declared once as a global @font-face in app/inter.css (loading
-// /fonts/OpenType-TT/TuraenSansRegular/Variable-TT/TuraenSans.ttf?v=10 with
-// format('truetype')) and referenced through the --font-sans / --font-display /
+// /fonts/TuraenSans/Web-TT/TuraenSans.woff2 with format('woff2') and
+// /fonts/TuraenSans/Web-TT/TuraenSans.woff with format('woff') as the ordered
+// fallback) and referenced through the --font-sans / --font-display /
 // --font-heading / --font-mono tokens; no next/font loader is required here.
 //
 // The @font-face declares `font-weight: 400` -- the single static weight the

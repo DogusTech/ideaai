@@ -10,10 +10,23 @@ import {
   isAzureFoundryModel,
 } from '@/lib/model-capabilities';
 import { FOUNDRY_SYSTEM_PROMPT, isFoundryConfigured, requestFoundryChat } from '@/lib/azure-foundry';
+import {
+  AZURE_RESPONSES_MODEL,
+  isAstraModel,
+} from '@/lib/model-capabilities';
+import {
+  isResponsesConfigured,
+  normalizeResponsesEffort,
+  requestResponsesChat,
+  resolveResponsesConfig,
+  toResponsesContent,
+  type ResponsesInputMessage,
+} from '@/lib/azure-openai-responses';
 import { CLOUD_AGENT_SYSTEM_PROMPT, WORKSPACE_CHAT_TOOLS } from '@/lib/agent-tools';
 import { describeFetchFailure } from '@/lib/network-resilience';
 import { conversationHasImages, extractImageParts, dataUrlToBase64, contentToText } from '@/lib/multimodal';
 import { isVisionCapableModel, visionModelRequiredMessage, RECOMMENDED_VISION_MODELS } from '@/lib/vision-models';
+import { sanitizeToolMessageOrder } from '@/lib/tool-message-sanitizer';
 
 const OLLAMA_REQUEST_TIMEOUT_MS = 60000;
 const LOCAL_OLLAMA_URL = 'http://127.0.0.1:11434';
@@ -45,7 +58,14 @@ export async function POST(request: Request) {
   try {
     const apiKey = request.headers.get('X-API-Key');
     const body = await request.json();
-    const { messages, model } = body;
+    const { model } = body;
+    // Normalize the conversation once so every transport (Foundry, Responses,
+    // BYOK OpenAI/Gemini) receives a valid tool-call ordering: each `tool`
+    // message must respond to an immediately preceding `assistant.tool_calls`,
+    // and orphaned/dangling tool references are dropped instead of poisoning
+    // the provider request.
+    const rawMessages: any[] = Array.isArray(body?.messages) ? body.messages : [];
+    const messages = sanitizeToolMessageOrder<any>(rawMessages);
     
     // ==========================================
     // 1. IDEAAI LOCAL ENGINE (LOCAL OLLAMA TEST ROUTE)
@@ -124,7 +144,7 @@ Follow that profile consistently. Never invent tool results, file changes, tests
       // retained turns' `images` so vision input survives context trimming.
       const packedByRole = formattedMessages.map((message) => ({
         role: message.role,
-        images: Array.isArray(message.images) ? message.images : [],
+        images: Array.isArray((message as { images?: unknown }).images) ? (message as { images: string[] }).images : [],
       }));
       const messagesWithImages = packedMessages.map((message, index) => {
         const source = packedByRole[packedByRole.length - packedMessages.length + index];
@@ -201,6 +221,106 @@ Follow that profile consistently. Never invent tool results, file changes, tests
           : `${targetName} sunucusuna bağlanılamadı. Ollama'nın localhost:11434 üzerinde çalıştığından emin olun. Detay: ${lastError?.name === 'AbortError' ? 'Bağlantı zaman aşımına uğradı' : failureMessage}`
       }, { status: contextOverflow ? 422 : 504 });
     }
+    // ==========================================
+    // 1b. CLOUD ENGINE - AZURE OPENAI RESPONSES (GPT-6.2 Astra)
+    //     Responses surface via AZURE_OPENAI_RESPONSES_ENDPOINT.
+    //     Reuses the existing Azure AI Foundry API key.
+    // ==========================================
+    const responsesRequested = isAstraModel(String(model || ''));
+
+    if (responsesRequested) {
+      if (!isResponsesConfigured()) {
+        // Distinguish a missing endpoint from a missing key so the operator
+        // knows exactly which variable to add. Never print the values.
+        const { endpoint } = resolveResponsesConfig();
+        if (!endpoint) {
+          return NextResponse.json(
+            { error: 'AZURE_OPENAI_RESPONSES_ENDPOINT is not set. Add the Azure OpenAI Responses URL to .env.local to enable GPT-6.2 Astra.' },
+            { status: 503 }
+          );
+        }
+        return NextResponse.json(
+          { error: 'AZURE_FOUNDRY_API_KEY is not set. Add it to .env.local to enable GPT-6.2 Astra.' },
+          { status: 503 }
+        );
+      }
+
+      const reasoningEffort = normalizeResponsesEffort(String(body?.reasoningEffort || body?.thinkingDepth || ''));
+      const responsesInstructions = FOUNDRY_SYSTEM_PROMPT;
+      const responsesInput: ResponsesInputMessage[] = (Array.isArray(messages) ? messages : [])
+        .filter((m: any) => m && m.role !== 'system')
+        .map((m: any) => ({
+          role: (m.role === 'assistant' || m.role === 'model' ? 'assistant' : 'user') as ResponsesInputMessage['role'],
+          content: toResponsesContent(m.content),
+        }))
+        .filter((m) => (typeof m.content === 'string' ? m.content.trim().length > 0 : m.content.length > 0));
+
+      const streamRequested = body?.stream !== false;
+      const abortController = new AbortController();
+
+      // Stream SSE straight through, mapping Responses text deltas onto the
+      // same `{ token, done }` frames the Turaen chat surface already consumes.
+      if (streamRequested) {
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            const result = await requestResponsesChat({
+              model: AZURE_RESPONSES_MODEL,
+              instructions: responsesInstructions,
+              input: responsesInput,
+              reasoningEffort,
+              stream: true,
+              signal: abortController.signal,
+              onToken: (token) => {
+                try {
+                  controller.enqueue(encoder.encode(`data: ${JSON.stringify({ token, done: false })}\n\n`));
+                } catch { /* consumer already closed the stream */ }
+              },
+            });
+
+            if (result.ok) {
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({ token: '', done: true, model: result.model, toolCalls: [] })}\n\n`));
+            } else {
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({ error: result.error, code: result.errorCode, done: true })}\n\n`));
+            }
+            try { controller.close(); } catch { /* already closed */ }
+          },
+          cancel() {
+            try { abortController.abort(); } catch { /* already aborted */ }
+          },
+        });
+
+        return new Response(stream, {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache, no-transform',
+            Connection: 'keep-alive',
+            'X-Accel-Buffering': 'no',
+          },
+        });
+      }
+
+      const result = await requestResponsesChat({
+        model: AZURE_RESPONSES_MODEL,
+        instructions: responsesInstructions,
+        input: responsesInput,
+        reasoningEffort,
+        stream: false,
+        signal: abortController.signal,
+      });
+
+      if (!result.ok) {
+        return NextResponse.json(
+          { error: result.error, code: result.errorCode },
+          { status: result.status || (result.errorCode === 'MISSING_API_KEY' || result.errorCode === 'MISSING_ENDPOINT' ? 503 : 502) }
+        );
+      }
+
+      return NextResponse.json({ response: result.content, model: result.model, toolCalls: [] });
+    }
+
+
 
     // ==========================================
     // 2. CLOUD ENGINE - AZURE AI FOUNDRY (Turaen-EU)
@@ -232,6 +352,12 @@ Follow that profile consistently. Never invent tool results, file changes, tests
           // Preserve multimodal content parts so attached images reach Foundry;
           // plain strings pass through unchanged for text-only flows.
           content: m.content,
+          // Carry native tool-call metadata through unchanged so an assistant
+          // turn's `tool_calls` and its `tool` replies keep the ordering the
+          // provider requires.
+          ...(Array.isArray(m.tool_calls) ? { tool_calls: m.tool_calls } : {}),
+          ...(typeof m.tool_call_id === 'string' ? { tool_call_id: m.tool_call_id } : {}),
+          ...(typeof m.name === 'string' ? { name: m.name } : {}),
         })),
       ];
 
@@ -393,7 +519,12 @@ replacement text
       } else {
         const cleanMessages = messages.map((m: any) => ({
           role: m.role,
-          content: m.content
+          content: m.content,
+          // Keep native tool-call metadata so ordered assistant/tool pairs are
+          // not broken apart before reaching OpenAI.
+          ...(Array.isArray(m.tool_calls) ? { tool_calls: m.tool_calls } : {}),
+          ...(typeof m.tool_call_id === 'string' ? { tool_call_id: m.tool_call_id } : {}),
+          ...(typeof m.name === 'string' ? { name: m.name } : {}),
         }));
 
         const res = await fetch('https://api.openai.com/v1/chat/completions', {

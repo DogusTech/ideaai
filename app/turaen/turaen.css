@@ -2,8 +2,9 @@
    Turaen — landing page styles (Light-mode Zero-State aesthetic)
    Scoped to the .turaen-landing root so nothing else in the app is affected.
 
-   Typography: 'Turaen Sans' Web-TT. The exported web build only carries the
-   Latin subset (space, 0-9, A-Z, a-z). We keep 'Turaen Sans' FIRST so every
+   Typography: 'Turaen Sans' Web-TT. The exported web build (woff2 + woff) only
+   carries the Latin subset (space, 0-9, A-Z, a-z). We keep 'Turaen Sans' FIRST
+   so every
    Latin glyph renders in the brand face, and add a generic system stack ONLY
    as a glyph-level fallback for the punctuation / accented / Turkish glyphs
    the subset does not yet contain. Because the browser falls through per
@@ -18,9 +19,8 @@
   font-synthesis-weight: none;
   font-display: swap;
   src:
-    url('/fonts/OpenType-TT/TuraenSansRegular/Web-TT/TuraenSans.woff2') format('woff2'),
-    url('/fonts/OpenType-TT/TuraenSansRegular/Web-TT/TuraenSans.woff') format('woff'),
-    url('/fonts/OpenType-TT/TuraenSansRegular/Web-TT/TuraenSans.ttf') format('truetype');
+    url('/fonts/TuraenSans/Web-TT/TuraenSans.woff2') format('woff2'),
+    url('/fonts/TuraenSans/Web-TT/TuraenSans.woff') format('woff');
 }
 
 .turaen-landing {

@@ -12,6 +12,7 @@ import {
   computeGpuUsage,
   gpuUsagePercent,
   normalizeGpuProvenance,
+  resolveGpuChatEndpoint,
   resolveGpuConfig,
   roundCurrency,
 } from "@/lib/gpu-metering"
@@ -148,7 +149,7 @@ export async function POST(request: Request) {
     )
   }
 
-  const endpoint = config.endpoint
+  const endpoint = resolveGpuChatEndpoint(config.endpoint)
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), GPU_REQUEST_TIMEOUT_MS)
 
@@ -159,7 +160,7 @@ export async function POST(request: Request) {
 
   try {
     const upstream = await fetchWithRetry(
-      `${endpoint}/v1/chat/completions`,
+      endpoint,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -182,8 +183,14 @@ export async function POST(request: Request) {
       try { detail = (await upstream.text()).slice(0, 500) } catch { /* body unreadable */ }
       return NextResponse.json(
         {
-          error: `Self-hosted Cloud GPU returned HTTP ${upstream.status}. ${detail}`.trim(),
+          // Include the exact resolved URL so a 404 immediately shows which path
+          // was called (e.g. a doubled `/v1/chat/completions` from a mis-set
+          // MODAL_GPU_ENDPOINT_URL).
+          error:
+            `Self-hosted Cloud GPU returned HTTP ${upstream.status} at ${endpoint}. ` +
+            `Verify MODAL_GPU_ENDPOINT_URL points at your Modal chat-completions route. ${detail}`.trim(),
           code: "GPU_UPSTREAM_ERROR",
+          target: endpoint,
           activeSeconds: 0,
           billedAmount: 0,
           remainingQuota: before.remainingQuota,
@@ -262,9 +269,10 @@ export async function POST(request: Request) {
     return NextResponse.json(
       {
         error: aborted
-          ? `Self-hosted Cloud GPU request timed out after ${GPU_REQUEST_TIMEOUT_MS / 1000}s. Nothing was billed. Detail: ${detail}`
-          : `Self-hosted Cloud GPU is unreachable. Nothing was billed. Detail: ${detail}`,
+          ? `Self-hosted Cloud GPU request timed out after ${GPU_REQUEST_TIMEOUT_MS / 1000}s at ${endpoint}. Nothing was billed. Detail: ${detail}`
+          : `Self-hosted Cloud GPU is unreachable at ${endpoint}. Nothing was billed. Detail: ${detail}`,
         code: aborted ? "GPU_TIMEOUT" : "GPU_NETWORK_ERROR",
+        target: endpoint,
         activeSeconds: 0,
         billedAmount: 0,
         remainingQuota: before.unlimited ? null : before.remainingQuota,

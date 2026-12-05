@@ -11,6 +11,8 @@ import { TuraenLogo } from "@/components/brand/turaen-logo"
 import { type PlanState, hasUnlimitedQuota, isPro, planDisplayName, savePlanState } from "@/lib/plan-entitlements"
 import { startStripeCheckout } from "@/lib/stripe-billing"
 import { setThemePreference, readStoredTheme, type ThemePreference } from "@/lib/theme"
+import { PREFERRED_BROWSER_OPTIONS, readPreferredBrowser, savePreferredBrowser, type PreferredBrowser } from "@/lib/external-browser"
+import { readStorage, writeStorage } from "@/lib/storage-keys"
 
 /** Maps a stored theme preference to the human label used in the settings UI. */
 function storedTheLabel(preference: ThemePreference): string {
@@ -96,11 +98,14 @@ export function SettingsModal({ isOpen, onClose, initialTab = "general", userEma
   const [gpuNotice, setGpuNotice] = useState("")
   /** Selected workspace layout card (Appearance tab). */
   const [layoutChoice, setLayoutChoice] = useState<"compact" | "comfortable">("comfortable")
+  /** Preferred external browser used for Log In / Sign Up hand-off (default: Edge). */
+  const [preferredBrowser, setPreferredBrowser] = useState<PreferredBrowser>("edge")
 
   useEffect(() => {
     if (isOpen) {
       setActiveTab(resolveTab(initialTab))
       setSkillsList(getStoredSkills())
+      setPreferredBrowser(readPreferredBrowser())
       void AgentBridge.getGitHubAuth().then((result) => {
         if (result?.success) setGithubAuth(result)
       })
@@ -110,7 +115,7 @@ export function SettingsModal({ isOpen, onClose, initialTab = "general", userEma
   useEffect(() => {
     if (!isOpen) return
     const keys = ["language", "startup", "typography", "fontScale", "autosave", "approval", "worktree", "systemRules", "shell", "terminalFontSize", "liveStreaming", "cloudSync"]
-    const stored = Object.fromEntries(keys.map((key) => [key, localStorage.getItem(`ideaai_${key}`) || ""]))
+    const stored = Object.fromEntries(keys.map((key) => [key, readStorage(`turaen_${key}`) || ""]))
     // The theme is owned by the shared controller (canonical `turaen-theme` key).
     const preferenceValue = readStoredTheme()
     setPreference({ ...stored, theme: preferenceValue === "dark" ? "Dark" : preferenceValue === "light" ? "Light" : "System" })
@@ -200,8 +205,8 @@ export function SettingsModal({ isOpen, onClose, initialTab = "general", userEma
   const savePreference = (key: string, value: string) => {
     setPreference((current) => ({ ...current, [key]: value }))
     // The theme is persisted by the shared controller's canonical key; other
-    // preferences keep their per-key storage.
-    if (key !== "theme") localStorage.setItem(`ideaai_${key}`, value)
+    // preferences write to their canonical `turaen_*` key (legacy alias cleared).
+    if (key !== "theme") writeStorage(`turaen_${key}`, value)
     applyPreference(key, value)
   }
 
@@ -220,7 +225,7 @@ export function SettingsModal({ isOpen, onClose, initialTab = "general", userEma
   }
 
   const testProviderKey = async (label: string, storageKey: string, url: string, makeHeaders: (key: string) => Record<string, string>, queryKey = false) => {
-    const key = localStorage.getItem(storageKey)?.trim()
+    const key = readStorage(storageKey)?.trim()
     if (!key) { setKeyTest((current) => ({ ...current, [label]: "Add an API key first" })); return }
     setKeyTest((current) => ({ ...current, [label]: "Checking…" }))
     try {
@@ -333,7 +338,8 @@ export function SettingsModal({ isOpen, onClose, initialTab = "general", userEma
                 <h3 className="text-2xl font-semibold tracking-tight text-[#111827]">Appearance</h3>
                 <p className="mt-2 text-sm text-[#6b7280]">Pick a workspace layout and typography scale. Turaen is a crisp light-mode interface.</p>
               </header>
-              {/* Selectable layout cards. */}
+              {/* Selectable layout cards: clean rectangular surfaces (rounded-lg,
+                  comfortable padding, crisp hairline border, clear active ring). */}
               <div className="grid grid-cols-2 gap-3">
                 {(["comfortable", "compact"] as const).map((choice) => (
                   <button
@@ -341,17 +347,23 @@ export function SettingsModal({ isOpen, onClose, initialTab = "general", userEma
                     type="button"
                     onClick={() => { setLayoutChoice(choice); savePreference("fontScale", choice === "compact" ? "Compact" : "Comfortable") }}
                     data-selected={layoutChoice === choice}
-                    className="turaen-layout-card flex flex-col gap-3 p-4 text-left"
+                    aria-pressed={layoutChoice === choice}
+                    className={`turaen-layout-card flex flex-col gap-3 rounded-lg p-4 text-left ${layoutChoice === choice ? "ring-1 ring-[var(--turaen-action)]" : ""}`}
                   >
-                    <div className="flex h-16 w-full items-end gap-1.5 rounded-lg border border-[#e5e7eb] bg-[#f8f9fa] p-2">
-                      <span className="h-3 w-3 rounded-full bg-[#d1d5db]" />
-                      <span className={`rounded bg-[#111827] ${choice === "compact" ? "h-3 w-16" : "h-4 w-24"}`} />
-                      <span className={`rounded bg-[#d1d5db] ${choice === "compact" ? "h-3 w-8" : "h-4 w-12"}`} />
+                    <div className="flex h-16 w-full items-end gap-1.5 rounded-md border border-[var(--turaen-hairline)] bg-[var(--turaen-surface-muted)] p-2">
+                      <span className="h-3 w-3 rounded-full bg-[var(--turaen-hairline)]" />
+                      <span className={`rounded bg-[var(--turaen-action)] ${choice === "compact" ? "h-3 w-16" : "h-4 w-24"}`} />
+                      <span className={`rounded bg-[var(--turaen-hairline)] ${choice === "compact" ? "h-3 w-8" : "h-4 w-12"}`} />
                     </div>
-                    <div>
-                      <p className="text-sm font-medium capitalize text-[#111827]">{choice}</p>
-                      <p className="mt-0.5 text-[11px] text-[#9ca3af]">{choice === "compact" ? "Denser rows, tighter spacing" : "Generous whitespace, larger rhythm"}</p>
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-sm font-medium capitalize text-[var(--turaen-ink)]">{choice}</p>
+                      {layoutChoice === choice && (
+                        <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-[var(--turaen-action)] text-[var(--turaen-action-ink)]">
+                          <Check size={11} strokeWidth={3} />
+                        </span>
+                      )}
                     </div>
+                    <p className="text-[11px] leading-4 text-[var(--turaen-ink-muted)]">{choice === "compact" ? "Denser rows, tighter spacing" : "Generous whitespace, larger rhythm"}</p>
                   </button>
                 ))}
               </div>
@@ -586,11 +598,11 @@ export function SettingsModal({ isOpen, onClose, initialTab = "general", userEma
           {activeTab === "provider-byok" && <section className="max-w-2xl space-y-6">
             <header><h3 className="text-2xl font-semibold tracking-tight">Bring your own keys</h3><p className="mt-2 text-sm text-[#6b7280]">Keys stay in this app profile. Test a key to check that the provider accepts it.</p></header>
             {[
-              { label: "OpenAI", key: "ideaai_openai_api_key", url: "https://api.openai.com/v1/models", headers: (value: string) => ({ Authorization: `Bearer ${value}` }) },
-              { label: "Anthropic", key: "ideaai_anthropic_api_key", url: "https://api.anthropic.com/v1/models", headers: (value: string) => ({ "x-api-key": value, "anthropic-version": "2023-06-01" }) },
-              { label: "Google Gemini", key: "ideaai_google_api_key", url: "https://generativelanguage.googleapis.com/v1beta/models?key=", headers: (_value: string) => ({}), queryKey: true },
-              { label: "OpenRouter", key: "ideaai_openrouter_api_key", url: "https://openrouter.ai/api/v1/models", headers: (value: string) => ({ Authorization: `Bearer ${value}` }) },
-            ].map((prov) => <div key={prov.key} className="rounded-[20px] border border-[#e5e7eb] bg-[#ffffff] p-4"><label className="block text-sm font-medium">{prov.label}<input type="password" autoComplete="off" placeholder="Paste API key" defaultValue={typeof window !== "undefined" ? localStorage.getItem(prov.key) || "" : ""} onChange={(event) => localStorage.setItem(prov.key, event.target.value)} className="mt-2 w-full rounded-[14px] border border-[#e5e7eb] bg-white px-3 py-2.5 font-normal outline-none focus:border-black" /></label><div className="mt-3 flex items-center justify-between gap-3"><button type="button" onClick={() => void testProviderKey(prov.label, prov.key, prov.url, prov.headers, "queryKey" in prov && prov.queryKey)} className="h-[32px] px-4 rounded-full border border-[#e5e7eb] text-xs hover:bg-[#f8f9fa]">Test connection</button><span role="status" className="text-[11px] text-[#777]">{keyTest[prov.label] || "Stored on this device"}</span></div></div>)}
+              { label: "OpenAI", key: "turaen_openai_api_key", url: "https://api.openai.com/v1/models", headers: (value: string) => ({ Authorization: `Bearer ${value}` }) },
+              { label: "Anthropic", key: "turaen_anthropic_api_key", url: "https://api.anthropic.com/v1/models", headers: (value: string) => ({ "x-api-key": value, "anthropic-version": "2023-06-01" }) },
+              { label: "Google Gemini", key: "turaen_google_api_key", url: "https://generativelanguage.googleapis.com/v1beta/models?key=", headers: (_value: string) => ({}), queryKey: true },
+              { label: "OpenRouter", key: "turaen_openrouter_api_key", url: "https://openrouter.ai/api/v1/models", headers: (value: string) => ({ Authorization: `Bearer ${value}` }) },
+            ].map((prov) => <div key={prov.key} className="rounded-[20px] border border-[#e5e7eb] bg-[#ffffff] p-4"><label className="block text-sm font-medium">{prov.label}<input type="password" autoComplete="off" placeholder="Paste API key" defaultValue={typeof window !== "undefined" ? readStorage(prov.key) || "" : ""} onChange={(event) => writeStorage(prov.key, event.target.value)} className="mt-2 w-full rounded-[14px] border border-[#e5e7eb] bg-white px-3 py-2.5 font-normal outline-none focus:border-black" /></label><div className="mt-3 flex items-center justify-between gap-3"><button type="button" onClick={() => void testProviderKey(prov.label, prov.key, prov.url, prov.headers, "queryKey" in prov && prov.queryKey)} className="h-[32px] px-4 rounded-full border border-[#e5e7eb] text-xs hover:bg-[#f8f9fa]">Test connection</button><span role="status" className="text-[11px] text-[#777]">{keyTest[prov.label] || "Stored on this device"}</span></div></div>)}
           </section>}
 
           {activeTab === "general" && <section className="max-w-2xl space-y-5">
@@ -610,6 +622,19 @@ export function SettingsModal({ isOpen, onClose, initialTab = "general", userEma
               </label>
             ))}
             <label className="flex items-center justify-between rounded-[20px] border border-[#e5e7eb] bg-[#ffffff] px-4 py-3 text-sm">Auto-save drafts<input type="checkbox" checked={preference.autosave !== "false"} onChange={(event) => savePreference("autosave", String(event.target.checked))} className="accent-black" /></label>
+            <label className="flex items-center justify-between gap-5 rounded-[20px] border border-[#e5e7eb] bg-[#ffffff] px-4 py-3 text-sm">
+              <span className="flex flex-col">
+                <span>Preferred browser</span>
+                <span className="mt-0.5 text-[11px] font-normal text-[#9ca3af]">Where Log In and Sign Up open on the desktop app.</span>
+              </span>
+              <select
+                value={preferredBrowser}
+                onChange={(event) => setPreferredBrowser(savePreferredBrowser(event.target.value as PreferredBrowser))}
+                className="max-w-[56%] rounded-full border border-[#e5e7eb] bg-white px-3 py-1.5 text-xs text-[#000000] outline-none"
+              >
+                {PREFERRED_BROWSER_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+              </select>
+            </label>
           </section>}
 
           {activeTab === "agent" && <section className="max-w-2xl space-y-5">

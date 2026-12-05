@@ -3,6 +3,7 @@
 import React, { useState } from "react"
 import { motion, AnimatePresence } from "framer-motion"
 import { Check, Copy } from "lucide-react"
+import { readStorage, writeStorage } from "@/lib/storage-keys"
 
 export interface AgentSkill {
   id: string
@@ -58,13 +59,12 @@ const DEFAULT_SKILLS: AgentSkill[] = [
   }
 ]
 
-const SKILLS_STORAGE_KEY = "ideaai_local_skills"
+const SKILLS_STORAGE_KEY = "turaen_local_skills"
 
 export function getStoredSkills(): AgentSkill[] {
-  if (typeof window === "undefined") return DEFAULT_SKILLS
+  const raw = readStorage(SKILLS_STORAGE_KEY)
+  if (!raw) return DEFAULT_SKILLS
   try {
-    const raw = localStorage.getItem(SKILLS_STORAGE_KEY)
-    if (!raw) return DEFAULT_SKILLS
     return JSON.parse(raw) as AgentSkill[]
   } catch {
     return DEFAULT_SKILLS
@@ -72,8 +72,8 @@ export function getStoredSkills(): AgentSkill[] {
 }
 
 export function saveStoredSkills(skills: AgentSkill[]) {
-  if (typeof window === "undefined") return
-  localStorage.setItem(SKILLS_STORAGE_KEY, JSON.stringify(skills))
+  // `writeStorage` never throws on quota/security errors.
+  writeStorage(SKILLS_STORAGE_KEY, JSON.stringify(skills))
 }
 
 interface SkillsModalProps {

@@ -14,7 +14,7 @@ try {
   console.warn(`[env] Environment loading skipped: ${error && error.message ? error.message : error}`);
 }
 
-const { app, BrowserWindow, ipcMain, nativeTheme, safeStorage, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, nativeTheme, safeStorage, dialog, shell } = require('electron');
 const path = require('path');
 const fs = require('fs').promises;
 const os = require('os');
@@ -35,6 +35,122 @@ const resolvedAppIconPath = app.isPackaged && process.platform === 'win32' && fs
   ? appIconFallbackPath
   : appIconPath;
 app.setAppUserModelId('com.aeternexus.turaen');
+
+// ---------------------------------------------------------------------------
+// Turaen custom protocol + single-instance handling.
+//
+// The desktop app signs users in through the web (in their preferred external
+// browser). When the web session is established the browser returns to the app
+// through `turaen://auth-callback`. Registering the scheme lets the OS route
+// that deep link back here, where we forward it to the renderer.
+// ---------------------------------------------------------------------------
+const TURAEN_PROTOCOL = 'turaen';
+if (process.defaultApp && process.argv.length >= 2) {
+  // Dev: register with the entry script so `electron main.js` handles the link.
+  app.setAsDefaultProtocolClient(TURAEN_PROTOCOL, process.execPath, [path.resolve(process.argv[1])]);
+} else {
+  app.setAsDefaultProtocolClient(TURAEN_PROTOCOL);
+}
+
+// Single-instance lock so a `turaen://` click focuses the running window instead
+// of spawning a second copy. On Windows/Linux the deep link arrives via the
+// `second-instance` event's argv.
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+
+// A queued `turaen://` deep link awaiting the renderer (declared at module scope
+// so both the deep-link dispatcher and createWindow's load handler can read it).
+let pendingProtocolUrl = null;
+/** Finds the first `turaen://` argument in an argv array (Windows/Linux). */
+function findProtocolUrl(argv) {
+  return Array.isArray(argv) ? argv.find((arg) => typeof arg === 'string' && arg.startsWith(`${TURAEN_PROTOCOL}://`)) || null : null;
+}
+
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  pendingProtocolUrl = findProtocolUrl(process.argv);
+
+  app.on('second-instance', (_event, argv) => {
+    const url = findProtocolUrl(argv);
+    if (url) dispatchProtocolUrl(url);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+
+  // macOS delivers deep links through `open-url` (may fire before `whenReady`).
+  app.on('open-url', (event, url) => {
+    event.preventDefault();
+    if (app.isReady()) dispatchProtocolUrl(url);
+    else pendingProtocolUrl = url;
+  });
+}
+
+/**
+ * Forwards an incoming `turaen://` deep link to the renderer. If the window is
+ * not ready yet, the URL is queued and flushed on `did-finish-load`.
+ */
+function dispatchProtocolUrl(url) {
+  if (!url) return;
+  try {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isLoading()) {
+      mainWindow.webContents.send('auth:deep-link', url);
+    } else {
+      pendingProtocolUrl = url;
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.once('did-finish-load', () => {
+          if (pendingProtocolUrl && mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('auth:deep-link', pendingProtocolUrl);
+            pendingProtocolUrl = null;
+          }
+        });
+      }
+    }
+  } catch (error) {
+    console.warn('[protocol] Could not forward deep link:', error && error.message ? error.message : error);
+  }
+}
+
+// Resolves a user-selected external browser to a Windows executable name.
+// Microsoft Edge is the default for first-time users.
+const EXTERNAL_BROWSER_COMMANDS = {
+  edge: 'msedge',
+  chrome: 'chrome',
+  brave: 'brave',
+  firefox: 'firefox',
+};
+
+/**
+ * Launches `url` in the user's preferred external browser. On Windows it tries
+ * the named browser first and falls back to the OS default (`shell.openExternal`)
+ * whenever the command is unavailable; other platforms always use the default.
+ */
+async function openPreferredExternalBrowser(url, preferredBrowser) {
+  if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return { success: false, error: 'Only http(s) URLs can be opened externally.' };
+  const preference = typeof preferredBrowser === 'string' ? preferredBrowser : 'edge';
+  if (preference !== 'system' && process.platform === 'win32') {
+    const command = EXTERNAL_BROWSER_COMMANDS[preference];
+    if (command) {
+      try {
+        const child = spawn('cmd.exe', ['/c', 'start', '', command, url], { windowsHide: true, detached: true, stdio: 'ignore' });
+        child.unref();
+        return { success: true, browser: preference };
+      } catch (error) {
+        console.warn(`[shell] Could not launch ${preference}, falling back to system default:`, error && error.message ? error.message : error);
+      }
+    }
+  }
+  try {
+    await shell.openExternal(url);
+    return { success: true, browser: 'system' };
+  } catch (error) {
+    return { success: false, error: error && error.message ? error.message : 'Could not open the external browser.' };
+  }
+}
+
+
 const userDataPath = path.join(app.getPath('home'), '.togetlinkk-data');
 if (!fsSync.existsSync(userDataPath)) {
   fsSync.mkdirSync(userDataPath, { recursive: true });
@@ -221,6 +337,14 @@ ipcMain.handle('theme:set', (event, themeMode) => {
     return false;
   }
 });
+
+// Opens a URL in the user's preferred external browser. Delegates to the shared
+// helper so the popup handler and this channel behave identically.
+ipcMain.handle('shell:open-external-browser', async (event, url, preferredBrowser) => {
+  if (!isTrustedModelRenderer(event)) return { success: false, error: 'Untrusted renderer.' };
+  return openPreferredExternalBrowser(url, preferredBrowser);
+});
+
 function parseModelSize(value) {
   const match = String(value || '').match(/([\d.]+)\s*(B|KB|MB|GB|TB)/i);
   if (!match) return 0;
@@ -1139,31 +1263,83 @@ ipcMain.on('terminal.activate', (event, id = 'default') => {
   if (isTrustedModelRenderer(event)) activeTerminalIds.set(event.sender.id, String(id));
 });
 
+// Cap on stdout/stderr returned across IPC. A runaway command (a dev server
+// logging for minutes, or a recursive listing of a huge tree) can produce
+// multi-megabyte output; forwarding it whole freezes the renderer and blows the
+// context window. We keep the tail (where errors usually appear) and a head
+// slice, with an explicit truncation marker.
+const COMMAND_OUTPUT_LIMIT = 60_000;
+function truncateCommandOutput(value) {
+  const text = String(value || '');
+  if (text.length <= COMMAND_OUTPUT_LIMIT) return text;
+  const head = text.slice(0, Math.floor(COMMAND_OUTPUT_LIMIT * 0.25));
+  const tail = text.slice(-Math.floor(COMMAND_OUTPUT_LIMIT * 0.7));
+  return `${head}\n… [output truncated: ${text.length - COMMAND_OUTPUT_LIMIT} characters omitted] …\n${tail}`;
+}
+
 function runCommandInTerminal(_event, command, cwd, workspaceRoot) {
   return new Promise((resolve) => {
     const workingDirectory = workspaceRoot
       ? resolveInsideWorkspace(path.resolve(workspaceRoot), cwd || '.')
       : path.resolve(cwd || os.homedir());
-    const { exec } = require('child_process');
-    exec(
-      String(command || ''),
-      {
+    // `spawn` is imported at the top of this module.
+    // Run through a real shell so pipes/quoting work, but with stdio detached:
+    // stdin is `ignore`, so any command that tries to prompt for input (git
+    // commit opening an editor, npm init, apt-get) receives EOF immediately and
+    // fails fast instead of hanging until the timeout.
+    let child;
+    try {
+      child = spawn(String(command || ''), {
         cwd: workingDirectory,
+        shell: true,
         windowsHide: true,
-        maxBuffer: 10 * 1024 * 1024,
-        timeout: 300000,
-      },
-      (error, stdout, stderr) => {
-        const exitCode = error ? (typeof error.code === 'number' ? error.code : 1) : 0;
-        resolve({
-          success: exitCode === 0,
-          exitCode,
-          stdout: String(stdout || ''),
-          stderr: String(stderr || ''),
-          error: error ? String(error.message || '') : undefined,
-        });
-      }
-    );
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, GIT_EDITOR: 'true', GIT_PAGER: 'cat', PAGER: 'cat', CI: '1', NO_COLOR: '1', TERM: 'dumb' },
+      });
+    } catch (error) {
+      resolve({ success: false, exitCode: 1, stdout: '', stderr: '', error: String(error.message || '') });
+      return;
+    }
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    // Hard timeout shorter than the old 5-minute wait so a hung/watching process
+    // cannot lock the agent turn; the wall-clock guard in the renderer is 180s.
+    const timeoutMs = 120_000;
+    const finish = (payload) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(payload);
+    };
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch {}
+      finish({
+        success: false,
+        exitCode: 124,
+        stdout: truncateCommandOutput(stdout),
+        stderr: truncateCommandOutput(stderr),
+        error: `Command exceeded ${timeoutMs / 1000}s and was terminated.`,
+      });
+    }, timeoutMs);
+    child.stdout.on('data', (chunk) => {
+      // Keep a bounded buffer while streaming so memory stays flat on huge output.
+      stdout = (stdout + String(chunk)).slice(-COMMAND_OUTPUT_LIMIT * 2);
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr = (stderr + String(chunk)).slice(-COMMAND_OUTPUT_LIMIT * 2);
+    });
+    child.once('error', (error) => finish({ success: false, exitCode: 1, stdout: truncateCommandOutput(stdout), stderr: truncateCommandOutput(stderr), error: String(error.message || '') }));
+    child.once('close', (code, signal) => {
+      const exitCode = typeof code === 'number' ? code : (signal ? 1 : 0);
+      finish({
+        success: exitCode === 0,
+        exitCode,
+        stdout: truncateCommandOutput(stdout),
+        stderr: truncateCommandOutput(stderr),
+        error: exitCode === 0 ? undefined : `Command exited with code ${exitCode}${signal ? ` (${signal})` : ''}.`,
+      });
+    });
   });
 }
 
@@ -1200,11 +1376,35 @@ ipcMain.handle('inspect-workspace', async (event, rootPath) => {
   }
 });
 
-ipcMain.handle('read-file-in-workspace', async (event, rootPath, filePath) => {
+ipcMain.handle('read-file-in-workspace', async (event, rootPath, filePath, options) => {
   try {
     const resolvedPath = resolveInsideWorkspace(rootPath, filePath);
     const content = await fs.readFile(resolvedPath, 'utf-8');
-    return { success: true, content };
+    const lines = content.split(/\r?\n/);
+    const startLine = options && Number.isFinite(options.startLine) ? Math.max(1, Math.floor(options.startLine)) : undefined;
+    const endLine = options && Number.isFinite(options.endLine) ? Math.floor(options.endLine) : undefined;
+
+    // Explicit window request: return just the requested slice so a bounded read
+    // of a huge file stays cheap.
+    if (startLine !== undefined || endLine !== undefined) {
+      const s = startLine ?? 1;
+      const e = Math.min(lines.length, endLine !== undefined ? endLine : lines.length);
+      return { success: true, content: lines.slice(s - 1, e).join('\n'), windowed: true, totalLines: lines.length };
+    }
+
+    // Unbounded read of a large file: cap to the first window plus a paging
+    // footer so it can never overflow the model's context window (which causes
+    // amnesia/looping). Small files are returned in full.
+    if (lines.length > 400) {
+      const windowed = lines.slice(0, 350).join('\n');
+      return {
+        success: true,
+        content: `${windowed}\n[Showing lines 1-350 of ${lines.length} total lines. Pass start_line and end_line to read specific sections.]`,
+        truncated: true,
+        totalLines: lines.length,
+      };
+    }
+    return { success: true, content, totalLines: lines.length };
   } catch (error) {
     return { success: false, error: error.message };
   }
@@ -1221,6 +1421,39 @@ ipcMain.handle('write-file-in-workspace', async (event, rootPath, filePath, cont
   }
 });
 
+/**
+ * Locates `needle` inside `haystack` tolerating CRLF/LF differences.
+ *
+ * Models routinely emit `\n` line endings while Windows files on disk use
+ * `\r\n` (or vice-versa). A byte-exact `indexOf` then fails and the edit is
+ * rejected even though the text is correct. Both sides are normalized to `\n`
+ * for matching and the returned `{start,end}` are mapped back to the original
+ * string so the replacement preserves the file's own line endings.
+ *
+ * Returns `null` when there is no match.
+ */
+function findAcrossLineEndings(haystack, needle) {
+  const direct = haystack.indexOf(needle);
+  if (direct >= 0) return { start: direct, end: direct + needle.length };
+  const normalizedHaystack = haystack.replace(/\r\n/g, '\n');
+  const normalizedNeedle = needle.replace(/\r\n/g, '\n');
+  const normalizedIndex = normalizedHaystack.indexOf(normalizedNeedle);
+  if (normalizedIndex < 0) return null;
+  // Map the normalized match offset back to the original (CRLF) string.
+  let originalStart = 0;
+  let normalizedOffset = 0;
+  while (normalizedOffset < normalizedIndex && originalStart < haystack.length) {
+    if (haystack[originalStart] === '\r' && haystack[originalStart + 1] === '\n') {
+      originalStart += 2;
+      normalizedOffset += 1;
+    } else {
+      originalStart += 1;
+      normalizedOffset += 1;
+    }
+  }
+  return { start: originalStart, end: originalStart + needle.length };
+}
+
 // Atomic search/replace edit used by the cloud agent's native `edit_file` tool.
 ipcMain.handle('edit-file-in-workspace', async (event, rootPath, filePath, search, replace) => {
   try {
@@ -1228,11 +1461,11 @@ ipcMain.handle('edit-file-in-workspace', async (event, rootPath, filePath, searc
     const before = await fs.readFile(resolvedPath, 'utf-8');
     const needle = String(search ?? '');
     if (!needle) return { success: false, error: 'edit_file requires a non-empty search string.' };
-    const firstIndex = before.indexOf(needle);
-    if (firstIndex < 0) {
+    const match = findAcrossLineEndings(before, needle);
+    if (!match) {
       return { success: false, error: `edit_file could not find the exact search text in ${filePath}. Read the file and retry with exact text.` };
     }
-    const after = before.slice(0, firstIndex) + String(replace ?? '') + before.slice(firstIndex + needle.length);
+    const after = before.slice(0, match.start) + String(replace ?? '') + before.slice(match.end);
     await fs.writeFile(resolvedPath, after, 'utf-8');
     return {
       success: true,
@@ -2000,7 +2233,10 @@ function createWindow() {
     height: 800,
     title: 'Turaen',
     icon: resolvedAppIconPath,
-    // Use a frameless desktop surface while retaining a native taskbar icon.
+    // Frameless desktop surface with a native taskbar icon: the renderer draws
+    // its own top-right window controls (−/□/×) that drive the window:* IPC
+    // channels, so the workspace can fill the frame edge-to-edge.
+    frame: false,
     titleBarStyle: 'hidden',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -2012,12 +2248,32 @@ function createWindow() {
   });
   mainWindow.setIcon(resolvedAppIconPath);
 
+  // Local dev rebuilds can leave stale HTTP-cached chunks/stylesheets that no
+  // longer exist after a Next.js recompile, which shows up as a 404 for the CSS
+  // and a flash of unstyled (raw black) text. In dev, wipe the HTTP cache once
+  // before the first document load so the freshest assets always win. Production
+  // keeps the standard cache for fast subsequent launches.
+  if (isDev) {
+    try { void mainWindow.webContents.session.clearCache(); } catch { /* cache is best-effort */ }
+    try { mainWindow.webContents.session.setCacheSize?.(0); } catch { /* not supported everywhere */ }
+  }
+
   // Microsoft Store Google Auth Fix (Hide Electron from User-Agent)
   mainWindow.webContents.userAgent = mainWindow.webContents.userAgent.replace(/Electron\/\S+/, "");
   app.userAgentFallback = app.userAgentFallback ? app.userAgentFallback.replace(/Electron\/\S+/, "") : "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
   
-  // Handle popups correctly for Firebase Auth
+  // Route external web links (auth, checkout, docs) to the user's preferred
+  // external browser instead of trapping them inside the Electron frame.
+  // Internal app URLs (same origin) are still allowed as child windows for
+  // Firebase Auth popups that must complete in-frame.
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    const isHttp = /^https?:\/\//i.test(url);
+    let sameOrigin = false;
+    try { sameOrigin = isHttp && new URL(url).origin === new URL(mainWindow.webContents.getURL()).origin; } catch { sameOrigin = false; }
+    if (isHttp && !sameOrigin) {
+      void openPreferredExternalBrowser(url);
+      return { action: 'deny' };
+    }
     return {
       action: 'allow',
       overrideBrowserWindowOptions: {
@@ -2030,6 +2286,25 @@ function createWindow() {
       }
     };
   });
+
+  // If a deep link arrived before the window existed (or before it finished
+  // loading), flush it to the renderer once the page is ready.
+  mainWindow.webContents.on('did-finish-load', () => {
+    if (pendingProtocolUrl && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('auth:deep-link', pendingProtocolUrl);
+      pendingProtocolUrl = null;
+    }
+  });
+
+  // Desktop entitlement refresh: when the app regains focus (e.g. the user
+  // returns from Stripe Checkout in their browser) prompt the renderer to
+  // re-read its plan so Pro unlocks without a manual reload.
+  mainWindow.on('focus', () => {
+    try {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('app:focus');
+    } catch { /* window is tearing down */ }
+  });
+
 
   // Wait for Next dev server to be ready
   (async () => {
@@ -2063,8 +2338,23 @@ function createWindow() {
     showMainWindow();
   });
 
-  mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
+  mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
     console.error(`[electron] did-fail-load (${errorCode}): ${errorDescription} for ${validatedURL}`);
+    // Ignore benign sub-frame aborts (e.g. a cancelled navigation / -3 ERR_ABORTED).
+    if (isMainFrame === false || errorCode === -3) return;
+
+    // A dev server emitting a 404 for a stale chunk or stylesheet during a
+    // rebuild is the classic "unstyled HTML" flash. Clear the HTTP cache and
+    // reload the main document once, cache-bypassed, so the fresh assets win.
+    const isLocalDevUrl = typeof validatedURL === 'string' && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\b/.test(validatedURL);
+    if (isDev && isLocalDevUrl && mainWindow && !mainWindow.isDestroyed() && !mainWindow.__devReloadAttempted) {
+      mainWindow.__devReloadAttempted = true;
+      (async () => {
+        try { await mainWindow.webContents.session.clearCache(); } catch { /* cache may already be empty */ }
+        try { mainWindow.webContents.reloadIgnoringCache(); } catch { /* window may be tearing down */ }
+      })();
+    }
+
     clearTimeout(showFallbackTimer);
     showMainWindow();
   });
@@ -2086,6 +2376,10 @@ try {
 }
 
 app.whenReady().then(() => {
+  // A second launch of the app never opens its own window: it defers to the
+  // running instance (which receives the deep link via `second-instance`).
+  if (!gotSingleInstanceLock) return;
+
   if (privacyGuardInstance) {
     try {
       privacyGuardInstance.initialize();

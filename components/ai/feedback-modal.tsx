@@ -3,6 +3,7 @@
 import React, { useState } from "react"
 import { motion, AnimatePresence } from "framer-motion"
 import { Check } from "lucide-react"
+import { readStorage, writeStorage } from "@/lib/storage-keys"
 
 interface FeedbackModalProps {
   isOpen: boolean
@@ -19,14 +20,14 @@ export function FeedbackModal({ isOpen, onClose }: FeedbackModalProps) {
     if (!feedbackText.trim()) return
 
     try {
-      const stored = JSON.parse(localStorage.getItem("ideaai_local_feedback") || "[]")
+      const stored = JSON.parse(readStorage("turaen_local_feedback") || "[]")
       stored.push({
         id: Date.now(),
         category,
         content: feedbackText.trim(),
         timestamp: new Date().toISOString()
       })
-      localStorage.setItem("ideaai_local_feedback", JSON.stringify(stored))
+      writeStorage("turaen_local_feedback", JSON.stringify(stored))
     } catch {
       // ignore
     }

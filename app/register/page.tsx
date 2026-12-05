@@ -8,12 +8,15 @@ import { auth } from "@/lib/firebase"
 import { signInWithPopup, GoogleAuthProvider, GithubAuthProvider } from "firebase/auth"
 import { Mail, ArrowRight } from "lucide-react"
 import { createSession } from "@/lib/api/auth"
+import { DesktopAuthRedirect, resolvePostAuthDestination } from "@/components/auth/desktop-auth-redirect"
 
 export default function IdeaAIRegister() {
   const router = useRouter()
   const [showSplash, setShowSplash] = useState(true)
   const [isLoading, setIsLoading] = useState(false)
   const [email, setEmail] = useState("")
+  /** Non-null when the page is a desktop auth hand-off returning to the app. */
+  const [desktopCallbackUrl, setDesktopCallbackUrl] = useState<string | null>(null)
 
   useEffect(() => {
     // 2.5 seconds splash screen
@@ -23,6 +26,13 @@ export default function IdeaAIRegister() {
     return () => clearTimeout(timer)
   }, [])
 
+  /** Routes a signed-in user back to the desktop app (or the web dashboard). */
+  const completeAuth = async (user: import("firebase/auth").User) => {
+    const destination = await resolvePostAuthDestination(user, "/mac-test")
+    if (destination.mode === "desktop") { setDesktopCallbackUrl(destination.url); return }
+    router.push(destination.path)
+  }
+
   const handleGoogleLogin = async () => {
     try {
       setIsLoading(true)
@@ -30,7 +40,7 @@ export default function IdeaAIRegister() {
       const result = await signInWithPopup(auth, provider)
       const idToken = await result.user.getIdToken()
       await createSession(idToken)
-      router.push("/mac-test") // Or wherever the dashboard is
+      await completeAuth(result.user)
     } catch (error) {
       console.error(error)
       setIsLoading(false)
@@ -51,11 +61,21 @@ export default function IdeaAIRegister() {
         localStorage.setItem("github_token", credential.accessToken)
       }
       
-      router.push("/mac-test")
+      await completeAuth(result.user)
     } catch (error) {
       console.error(error)
       setIsLoading(false)
     }
+  }
+
+  if (desktopCallbackUrl) {
+    return (
+      <div className="min-h-screen bg-white flex items-center justify-center px-6">
+        <div className="w-full max-w-[440px]">
+          <DesktopAuthRedirect callbackUrl={desktopCallbackUrl} />
+        </div>
+      </div>
+    )
   }
 
   if (showSplash) {
